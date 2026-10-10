@@ -3,7 +3,15 @@ const { PrismaClient } = require('@prisma/client');
 const { OAuth2Client } = require('google-auth-library');
 const { generateToken, generateVerificationToken, getVerificationTokenExpiry } = require('../utils/tokenUtils');
 const { isValidEmail, isValidPassword, isValidName, normalizeCountry } = require('../utils/validators');
-const { sendVerificationEmail, sendPasswordResetEmail } = require('./emailService');
+const {
+  sendVerificationEmail,
+  sendPasswordResetEmail,
+  sendPasswordChangedEmail,
+  sendEmailChangeVerificationEmail,
+  sendEmailChangeRequestedEmail,
+  sendEmailChangedEmail,
+  sendAccountDeletedEmail
+} = require('./emailService');
 const stripeService = require('./stripeService');
 
 const prisma = new PrismaClient();
@@ -211,26 +219,15 @@ const loginUser = async (email, password) => {
  */
 const updateUser = async (userId, updates) => {
   try {
-    const { name, email, password, organization, profession, intendedUsage } = updates;
+    // Email is deliberately not accepted here. Moving an account to a new address goes
+    // through requestEmailChange, which proves the new address belongs to the user
+    // before anything changes.
+    const { name, password, organization, profession, intendedUsage } = updates;
     const updateData = {};
 
     // Add name if provided
     if (name !== undefined) {
       updateData.name = name;
-    }
-
-    // Add email if provided (check for duplicates)
-    if (email !== undefined) {
-      const existingUser = await prisma.user.findUnique({
-        where: { email }
-      });
-
-      // If email exists and belongs to another user
-      if (existingUser && existingUser.id !== userId) {
-        return null; // Email conflict
-      }
-
-      updateData.email = email;
     }
 
     // Hash password if provided
@@ -271,11 +268,175 @@ const updateUser = async (userId, updates) => {
       }
     });
 
+    // Security notifications. These are how an account owner finds out about a change
+    // they did not make, so they are sent after the change has been saved and never
+    // block it: a mail failure is logged inside the email service.
+    if (updateData.password !== undefined) {
+      await sendPasswordChangedEmail({
+        toEmail: updatedUser.email,
+        name: updatedUser.name
+      });
+    }
+
     return updatedUser;
 
   } catch (error) {
     console.error('Update user error:', error);
     throw error;
+  }
+};
+
+/**
+ * Start a change of sign-in address.
+ *
+ * Nothing moves yet: the new address is held aside and sent a confirmation link, so an
+ * account can never be moved to an address its owner does not control, whether through
+ * a typo or someone else's doing. The current address is warned at the same time.
+ *
+ * @param {string} userId - User's ID
+ * @param {string} newEmail - Address the user wants to move to
+ * @returns {object} { success, message }
+ */
+const requestEmailChange = async (userId, newEmail) => {
+  try {
+    const canonicalEmail = String(newEmail).trim().toLowerCase();
+
+    if (!isValidEmail(canonicalEmail)) {
+      return { success: false, message: 'A valid email address is required' };
+    }
+
+    const user = await prisma.user.findUnique({
+      where: { id: userId }
+    });
+
+    if (!user) {
+      return { success: false, message: 'User not found' };
+    }
+
+    if (user.email.toLowerCase() === canonicalEmail) {
+      return { success: false, message: 'This is already your email address' };
+    }
+
+    const existingUser = await prisma.user.findUnique({
+      where: { email: canonicalEmail }
+    });
+
+    if (existingUser) {
+      return { success: false, message: 'That email address is already in use' };
+    }
+
+    const changeToken = generateVerificationToken();
+
+    await prisma.user.update({
+      where: { id: userId },
+      data: {
+        pendingEmail: canonicalEmail,
+        emailChangeToken: changeToken,
+        emailChangeExpires: getVerificationTokenExpiry()
+      }
+    });
+
+    // The new address has to prove it is reachable and belongs to this person.
+    await sendEmailChangeVerificationEmail({
+      toEmail: canonicalEmail,
+      name: user.name,
+      currentEmail: user.email,
+      changeToken
+    });
+
+    // The current address hears about it straight away, while the change can still be
+    // stopped: if the request was not theirs, someone else is in their account.
+    await sendEmailChangeRequestedEmail({
+      toEmail: user.email,
+      name: user.name,
+      newEmail: canonicalEmail
+    });
+
+    return {
+      success: true,
+      message: `Confirmation sent to ${canonicalEmail}. Your address changes once you confirm it from that inbox.`
+    };
+  } catch (error) {
+    console.error('Request email change error:', error);
+    return { success: false, message: 'Something went wrong. Please try again.' };
+  }
+};
+
+/**
+ * Complete a change of sign-in address using the token from the confirmation email.
+ * @param {string} changeToken - Token from the email link
+ * @returns {object} { success, message, user }
+ */
+const confirmEmailChange = async (changeToken) => {
+  try {
+    if (!changeToken) {
+      return { success: false, message: 'Confirmation token is required' };
+    }
+
+    const user = await prisma.user.findUnique({
+      where: { emailChangeToken: changeToken }
+    });
+
+    if (!user || !user.pendingEmail) {
+      return { success: false, message: 'Invalid or expired confirmation link' };
+    }
+
+    if (!user.emailChangeExpires || user.emailChangeExpires < new Date()) {
+      return { success: false, message: 'Confirmation link has expired. Please request the change again.' };
+    }
+
+    // Someone else may have registered that address while this request was waiting.
+    const addressTaken = await prisma.user.findUnique({
+      where: { email: user.pendingEmail }
+    });
+
+    if (addressTaken) {
+      await prisma.user.update({
+        where: { id: user.id },
+        data: {
+          pendingEmail: null,
+          emailChangeToken: null,
+          emailChangeExpires: null
+        }
+      });
+
+      return { success: false, message: 'That email address is already in use' };
+    }
+
+    const previousEmail = user.email;
+
+    const updatedUser = await prisma.user.update({
+      where: { id: user.id },
+      data: {
+        email: user.pendingEmail,
+        // Clicking this link proves the new address works, so it starts out verified.
+        emailVerified: true,
+        pendingEmail: null,
+        emailChangeToken: null,
+        emailChangeExpires: null
+      },
+      select: { id: true, email: true, name: true }
+    });
+
+    const changeDetails = {
+      name: updatedUser.name,
+      previousEmail,
+      newEmail: updatedUser.email
+    };
+
+    // Both addresses are told the change is done: the old one is the mailbox someone
+    // taking over an account would be cutting the real owner off from.
+    await sendEmailChangedEmail({ toEmail: previousEmail, ...changeDetails });
+    await sendEmailChangedEmail({ toEmail: updatedUser.email, ...changeDetails });
+
+    return {
+      success: true,
+      message: 'Your email address has been updated. Please sign in with your new address.',
+      user: updatedUser
+    };
+  } catch (error) {
+    console.error('Confirm email change error:', error);
+    return { success: false, message: 'Could not confirm the email change. Please try again.' };
   }
 };
 
@@ -347,6 +508,10 @@ const deleteUser = async (userId, { password, idToken } = {}) => {
       console.error('Delete user - Stripe cancellation failed:', stripeError);
       throw new Error('Unable to cancel the subscription with the payment provider');
     }
+
+    // Send the confirmation before the account goes: afterwards we no longer hold the
+    // address to send it to. A mail failure is logged and must not stop the deletion.
+    await sendAccountDeletedEmail({ toEmail: user.email, name: user.name });
 
     // Delete user (chats and messages will cascade delete)
     await prisma.user.delete({
@@ -575,6 +740,10 @@ const resetUserPassword = async (resetToken, newPassword) => {
       }
     });
 
+    // Confirm the change to the account owner. A reset someone else completed with a
+    // stolen link is only visible to the owner through this email.
+    await sendPasswordChangedEmail({ toEmail: user.email, name: user.name });
+
     return { success: true, message: 'Password has been reset successfully. You can now log in with your new password.' };
   } catch (error) {
     console.error('Password reset error:', error);
@@ -681,6 +850,8 @@ module.exports = {
   registerUser,
   loginUser,
   updateUser,
+  requestEmailChange,
+  confirmEmailChange,
   deleteUser,
   verifyEmail,
   resendVerificationEmail,

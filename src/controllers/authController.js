@@ -1,5 +1,6 @@
-const { registerUser, loginUser, verifyEmail, resendVerificationEmail, requestPasswordReset, resetUserPassword, socialLoginGoogle } = require('../services/authService');
+const { registerUser, loginUser, verifyEmail, confirmEmailChange, resendVerificationEmail, requestPasswordReset, resetUserPassword, socialLoginGoogle } = require('../services/authService');
 const { blacklistToken } = require('../utils/tokenUtils');
+const { recordLoginDevice } = require('../services/deviceService');
 
 /**
  * Handle user signup
@@ -59,6 +60,10 @@ const login = async (req, res) => {
 
     // Send appropriate response based on result
     if (result.success) {
+      // Remember the device and alert the owner if it is one we have not seen. Runs
+      // here rather than in the service because it needs the request's headers and IP.
+      await recordLoginDevice({ user: result.user, req });
+
       return res.status(200).json(result);
     } else {
       return res.status(401).json(result);
@@ -93,6 +98,8 @@ const googleSignIn = async (req, res) => {
     const result = await socialLoginGoogle(token);
 
     if (result.success) {
+      await recordLoginDevice({ user: result.user, req });
+
       return res.status(200).json(result);
     }
 
@@ -159,6 +166,39 @@ const verifyEmailAddress = async (req, res) => {
     return res.status(500).json({
       success: false,
       message: 'Server error during email verification'
+    });
+  }
+};
+
+/**
+ * Confirm a change of sign-in address from the link sent to the new address.
+ * @route GET /api/auth/verify-email-change?token=...
+ */
+const verifyEmailChange = async (req, res) => {
+  try {
+    // Accept the token from either place: the link puts it in the query string, and a
+    // frontend that reads the link and posts it sends a body.
+    const token = req.query.token || req.body?.token;
+
+    if (!token) {
+      return res.status(400).json({
+        success: false,
+        message: 'Confirmation token is required'
+      });
+    }
+
+    const result = await confirmEmailChange(token);
+
+    if (result.success) {
+      return res.status(200).json(result);
+    }
+
+    return res.status(400).json(result);
+  } catch (error) {
+    console.error('Verify email change controller error:', error);
+    return res.status(500).json({
+      success: false,
+      message: 'Server error during email change confirmation'
     });
   }
 };
@@ -266,6 +306,7 @@ module.exports = {
   googleSignIn,
   logout,
   verifyEmailAddress,
+  verifyEmailChange,
   resendVerification,
   forgotPassword,
   resetPassword

@@ -28,6 +28,11 @@ model User {
   emailVerificationExpires DateTime?
   passwordResetToken       String?   @unique
   passwordResetExpires     DateTime?
+  // A requested new sign-in address waits here until the owner of that address
+  // confirms it. The account keeps working on the old address until then.
+  pendingEmail             String?
+  emailChangeToken         String?   @unique
+  emailChangeExpires       DateTime?
   settings                 Json      @default("{\"theme\":\"light\",\"notifications\":true,\"chatHistoryEnabled\":true,\"language\":\"en\",\"modelTemperature\":0.7,\"exportFormat\":\"json\"}")
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -36,8 +41,29 @@ model User {
   chats         Chat[]
   subscription  Subscription?
   usageEvents   UsageEvent[]
+  loginDevices  LoginDevice[]
 
   @@map("users")
+}
+
+// LoginDevice model - the browsers and apps an account has signed in from.
+// A sign-in from anything not listed here is what triggers the new device email,
+// so the account owner hears about a login they did not make.
+model LoginDevice {
+  id         String   @id @default(cuid())
+  userId     String
+  deviceKey  String   // Hash identifying the device; never the raw user agent
+  label      String?  // Readable description shown in the email, e.g. "Chrome on Windows"
+  lastIp     String?  // Last IP seen for this device, shown in the email
+  lastSeenAt DateTime @default(now())
+  createdAt  DateTime @default(now())
+
+  // Relations
+  user       User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("login_devices")
+  // Covers lookups by user as well, since userId comes first in the key.
+  @@unique([userId, deviceKey])
 }
 
 // Subscription model - user subscription plans
@@ -100,7 +126,7 @@ model Message {
   id        String   @id @default(cuid())
   chatId    String
   role      String   // "user" or "assistant"
-  content   String   @db.Text
+  content   String   @db.LongText
   category  String?  // Category/perspective used for this message (Government, NGOs, Agribusinesses, Farmers, Integrated)
   metadata  Json?    // For storing additional data (context type, timestamps, etc.)
   createdAt DateTime @default(now())

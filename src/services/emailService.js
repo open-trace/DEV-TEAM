@@ -2,6 +2,17 @@ const nodemailer = require("nodemailer");
 
 let transporterPromise = null;
 
+// Where the links in our emails point. The product is Ask ADZA, so every link and
+// every mention of the product uses that name; OpenTrace Africa is named in the
+// footer as the organisation behind it, which is the relationship testers found
+// confusing when the emails said OpenTrace and the links said Ask ADZA.
+const WEB_BASE_URL = process.env.WEB_BASE_URL || "https://askadza.com";
+const PRODUCT_NAME = "Ask ADZA";
+const FOOTER_TEXT = `${PRODUCT_NAME} is built by OpenTrace Africa.`;
+
+const getFromEmail = () =>
+  process.env.MAIL_FROM || `${PRODUCT_NAME} <no-reply@askadza.com>`;
+
 /**
  * Build a reusable transporter
  */
@@ -48,38 +59,132 @@ const getTransporter = async () => {
   return transporterPromise;
 };
 
+const escapeHtml = (value) =>
+  String(value)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+
 /**
- * Send verification email with a one-time verification link.
+ * Format a date for display in an email, e.g. "16 October 2026".
  */
-const sendVerificationEmail = async ({ toEmail, name, verificationToken }) => {
-  const transporter = await getTransporter();
-  const appBaseUrl = process.env.APP_BASE_URL || "http://localhost:5000";
-  const fromEmail =
-    process.env.MAIL_FROM || "OpenTrace <no-reply@opentrace.local>";
+const formatDate = (date) => {
+  const parsed = date instanceof Date ? date : new Date(date);
 
-  const verificationUrl = `https://www.askadza.com/verify-email?token=${encodeURIComponent(verificationToken)}`;
+  if (Number.isNaN(parsed.getTime())) {
+    return null;
+  }
 
-  const info = await transporter.sendMail({
-    from: fromEmail,
-    to: toEmail,
-    subject: "Verify your email address",
-    html: `
-      <div style="font-family: Arial, sans-serif; line-height: 1.6; color: #222;">
-        <h2>Welcome to OpenTrace</h2>
-        <p>Hello${name ? ` ${name}` : ""},</p>
-        <p>Please verify your email to activate your account.</p>
+  return parsed.toLocaleDateString("en-GB", {
+    day: "numeric",
+    month: "long",
+    year: "numeric",
+  });
+};
+
+/**
+ * Format a date and time for display, e.g. "25 September 2026 at 14:32 UTC". Times are
+ * shown in UTC because we do not know the reader's timezone, and a labelled time they
+ * can convert beats an unlabelled one they may misread.
+ */
+const formatDateTime = (date) => {
+  const parsed = date instanceof Date ? date : new Date(date);
+
+  if (Number.isNaN(parsed.getTime())) {
+    return null;
+  }
+
+  const day = parsed.toLocaleDateString("en-GB", {
+    day: "numeric",
+    month: "long",
+    year: "numeric",
+    timeZone: "UTC",
+  });
+
+  const time = parsed.toLocaleTimeString("en-GB", {
+    hour: "2-digit",
+    minute: "2-digit",
+    timeZone: "UTC",
+  });
+
+  return `${day} at ${time} UTC`;
+};
+
+const formatPrice = (price) => `$${Number(price || 0).toFixed(2)}`;
+
+const greeting = (name) => `Hello${name ? ` ${name}` : ""},`;
+
+/**
+ * Render one email in both HTML and plain text.
+ *
+ * Every email carries a plain-text alternative: some clients show it instead of the
+ * HTML, and an HTML-only message is treated as a spam signal by several providers,
+ * which is part of why verification emails were landing in spam.
+ *
+ * @param {string} params.heading - Title shown at the top of the email
+ * @param {string} params.name - Recipient's name, may be null
+ * @param {string[]} params.lines - Paragraphs of body text
+ * @param {object} params.button - Optional { label, url } call to action
+ * @returns {object} { html, text }
+ */
+const renderEmail = ({ heading, name, lines = [], button = null }) => {
+  const htmlLines = lines
+    .map((line) => `        <p>${escapeHtml(line)}</p>`)
+    .join("\n");
+
+  const htmlButton = button
+    ? `
         <p>
           <a
-            href="${verificationUrl}"
+            href="${escapeHtml(button.url)}"
             style="display:inline-block;padding:10px 16px;background:#0a66c2;color:#fff;text-decoration:none;border-radius:6px;"
           >
-            Verify Email
+            ${escapeHtml(button.label)}
           </a>
-        </p>
-        <p>This link expires in 24 hours.</p>
-        <p>If you did not create this account, you can safely ignore this email.</p>
+        </p>`
+    : "";
+
+  const html = `
+      <div style="font-family: Arial, sans-serif; line-height: 1.6; color: #222;">
+        <h2>${escapeHtml(heading)}</h2>
+        <p>${escapeHtml(greeting(name))}</p>
+${htmlLines}${htmlButton}
+        <hr style="border:none;border-top:1px solid #e5e5e5;margin:24px 0;" />
+        <p style="color:#666;font-size:12px;">${escapeHtml(FOOTER_TEXT)}</p>
       </div>
-    `,
+    `;
+
+  const textButton = button ? [`${button.label}: ${button.url}`] : [];
+
+  const text = [
+    heading,
+    "",
+    greeting(name),
+    "",
+    ...lines,
+    ...(textButton.length ? ["", ...textButton] : []),
+    "",
+    "---",
+    FOOTER_TEXT,
+  ].join("\n");
+
+  return { html, text };
+};
+
+/**
+ * Send one email and log the Ethereal preview link in development.
+ */
+const sendEmail = async ({ toEmail, subject, heading, name, lines, button }) => {
+  const transporter = await getTransporter();
+  const { html, text } = renderEmail({ heading, name, lines, button });
+
+  const info = await transporter.sendMail({
+    from: getFromEmail(),
+    to: toEmail,
+    subject,
+    text,
+    html,
   });
 
   const previewUrl = nodemailer.getTestMessageUrl(info);
@@ -91,51 +196,336 @@ const sendVerificationEmail = async ({ toEmail, name, verificationToken }) => {
 
   return { info, previewUrl };
 };
+
+/**
+ * Send a notification email without letting a mail failure break the action that
+ * triggered it. A user must still end up with their new plan, their new password or
+ * their deleted account even if our mail server is down.
+ *
+ * @param {string} description - What the email is, for the log line
+ * @param {object} params - Arguments for sendEmail
+ * @returns {object} { sent, previewUrl }
+ */
+const sendNotificationEmail = async (description, params) => {
+  try {
+    const { previewUrl } = await sendEmail(params);
+    return { sent: true, previewUrl };
+  } catch (error) {
+    console.error(`Failed to send ${description} email:`, error);
+    return { sent: false, previewUrl: null };
+  }
+};
+
+/**
+ * Send verification email with a one-time verification link.
+ */
+const sendVerificationEmail = async ({ toEmail, name, verificationToken }) =>
+  sendEmail({
+    toEmail,
+    name,
+    subject: `Verify your email address for ${PRODUCT_NAME}`,
+    heading: `Welcome to ${PRODUCT_NAME}`,
+    lines: [
+      "Please verify your email to activate your account.",
+      "This link expires in 24 hours.",
+      "If you did not create this account, you can safely ignore this email.",
+    ],
+    button: {
+      label: "Verify Email",
+      url: `${WEB_BASE_URL}/verify-email?token=${encodeURIComponent(verificationToken)}`,
+    },
+  });
 
 /**
  * Send password reset email with a one-time reset link.
  */
-const sendPasswordResetEmail = async ({ toEmail, name, resetToken }) => {
-  const transporter = await getTransporter();
-  const fromEmail =
-    process.env.MAIL_FROM || "OpenTrace <no-reply@opentrace.local>";
-
-  const resetUrl = `https://www.askadza.com/reset-password?token=${encodeURIComponent(resetToken)}`;
-
-  const info = await transporter.sendMail({
-    from: fromEmail,
-    to: toEmail,
-    subject: "Reset your OpenTrace password",
-    html: `
-      <div style="font-family: Arial, sans-serif; line-height: 1.6; color: #222;">
-        <h2>Password Reset Request</h2>
-        <p>Hello${name ? ` ${name}` : ""},</p>
-        <p>We received a request to reset your password.</p>
-        <p>
-          <a
-            href="${resetUrl}"
-            style="display:inline-block;padding:10px 16px;background:#0a66c2;color:#fff;text-decoration:none;border-radius:6px;"
-          >
-            Reset Password
-          </a>
-        </p>
-        <p>This link expires in 1 hour.</p>
-        <p>If you did not request a password reset, you can safely ignore this email.</p>
-      </div>
-    `,
+const sendPasswordResetEmail = async ({ toEmail, name, resetToken }) =>
+  sendEmail({
+    toEmail,
+    name,
+    subject: `Reset your ${PRODUCT_NAME} password`,
+    heading: "Password reset request",
+    lines: [
+      "We received a request to reset your password.",
+      "This link expires in 1 hour.",
+      "If you did not request a password reset, you can safely ignore this email.",
+    ],
+    button: {
+      label: "Reset Password",
+      url: `${WEB_BASE_URL}/reset-password?token=${encodeURIComponent(resetToken)}`,
+    },
   });
 
-  const previewUrl = nodemailer.getTestMessageUrl(info);
+/**
+ * Tell the user a payment method was added to their account.
+ */
+const sendPaymentMethodAddedEmail = async ({ toEmail, name, cardBrand, last4 }) => {
+  // Stripe sends the brand lowercase ("visa"), which reads as a typo in a sentence.
+  const brand = cardBrand
+    ? `${cardBrand.charAt(0).toUpperCase()}${cardBrand.slice(1)}`
+    : null;
 
-  // Useful for development when using Ethereal
-  if (previewUrl) {
-    console.log("Email preview URL:", previewUrl);
-  }
+  const cardDescription = last4
+    ? `${brand ? `${brand} card` : "Card"} ending in ${last4}`
+    : "A new payment method";
 
-  return { info, previewUrl };
+  return sendNotificationEmail("payment method added", {
+    toEmail,
+    name,
+    subject: `A payment method was added to your ${PRODUCT_NAME} account`,
+    heading: "New payment method added",
+    lines: [
+      `${cardDescription} was added to your ${PRODUCT_NAME} account.`,
+      "If you added this, no action is needed.",
+      "If you did not add it, reset your password immediately and review your subscription settings.",
+    ],
+    button: {
+      label: "Review your account",
+      url: `${WEB_BASE_URL}/settings`,
+    },
+  });
 };
+
+/**
+ * Tell the user their plan changed. Dates are unchanged by a plan change: only the
+ * plan and the amount change, and the new amount applies from the next billing date.
+ */
+const sendSubscriptionChangedEmail = async ({
+  toEmail,
+  name,
+  planType,
+  price,
+  billingFrequency,
+  renewalDate,
+}) => {
+  const nextBilling = formatDate(renewalDate);
+
+  return sendNotificationEmail("subscription changed", {
+    toEmail,
+    name,
+    subject: `Your ${PRODUCT_NAME} plan is now ${planType}`,
+    heading: "Your plan has been updated",
+    lines: [
+      `You are now on the ${planType} plan at ${formatPrice(price)} ${billingFrequency || "monthly"}.`,
+      nextBilling
+        ? `Your next payment is due on ${nextBilling}.`
+        : "Your plan is active now.",
+      "If you did not make this change, reset your password immediately.",
+    ],
+    button: {
+      label: "View your subscription",
+      url: `${WEB_BASE_URL}/settings`,
+    },
+  });
+};
+
+/**
+ * Tell the user their subscription was cancelled, either at the end of the paid
+ * period or immediately for an account that was already past due.
+ */
+const sendSubscriptionCancelledEmail = async ({
+  toEmail,
+  name,
+  planType,
+  expiresAt,
+  endsImmediately = false,
+}) => {
+  const endDate = formatDate(expiresAt);
+
+  return sendNotificationEmail("subscription cancelled", {
+    toEmail,
+    name,
+    subject: `Your ${PRODUCT_NAME} subscription has been cancelled`,
+    heading: "Subscription cancelled",
+    lines: [
+      `Your ${planType || "paid"} subscription has been cancelled and will not renew.`,
+      endsImmediately
+        ? "Your account has returned to the Free plan."
+        : endDate
+          ? `You keep access until ${endDate}, after which your account returns to the Free plan.`
+          : "You keep access until the end of the current billing period, after which your account returns to the Free plan.",
+      "If you did not request this, reset your password immediately.",
+    ],
+    button: {
+      label: "View your subscription",
+      url: `${WEB_BASE_URL}/settings`,
+    },
+  });
+};
+
+/**
+ * Tell the user their subscription has ended and the account is back on Free.
+ */
+const sendSubscriptionEndedEmail = async ({ toEmail, name }) =>
+  sendNotificationEmail("subscription ended", {
+    toEmail,
+    name,
+    subject: `Your ${PRODUCT_NAME} subscription has ended`,
+    heading: "Your subscription has ended",
+    lines: [
+      "Your paid subscription has ended and your account is now on the Free plan.",
+      "You can subscribe again at any time from your settings.",
+    ],
+    button: {
+      label: "Choose a plan",
+      url: `${WEB_BASE_URL}/settings`,
+    },
+  });
+
+/**
+ * Tell the user their password changed. Sent after both a reset and a change made
+ * from the profile page: if it was not them, this email is how they find out.
+ */
+const sendPasswordChangedEmail = async ({ toEmail, name }) =>
+  sendNotificationEmail("password changed", {
+    toEmail,
+    name,
+    subject: `Your ${PRODUCT_NAME} password was changed`,
+    heading: "Your password was changed",
+    lines: [
+      `The password for your ${PRODUCT_NAME} account was changed.`,
+      "If you made this change, no action is needed.",
+      "If you did not make this change, reset your password immediately to regain control of the account.",
+    ],
+    button: {
+      label: "Reset your password",
+      url: `${WEB_BASE_URL}/forgot-password`,
+    },
+  });
+
+/**
+ * Ask the owner of a proposed new address to confirm it. Sent to the new address, and
+ * the account only moves there once this link is clicked, so a typo or someone else's
+ * address can never take over an account.
+ */
+const sendEmailChangeVerificationEmail = async ({
+  toEmail,
+  name,
+  currentEmail,
+  changeToken,
+}) =>
+  sendEmail({
+    toEmail,
+    name,
+    subject: `Confirm your new email address for ${PRODUCT_NAME}`,
+    heading: "Confirm your new email address",
+    lines: [
+      `A request was made to change the ${PRODUCT_NAME} sign-in address from ${currentEmail} to this one.`,
+      "Confirm it below to complete the change. Until then, the account keeps using the old address.",
+      "This link expires in 24 hours.",
+      "If you were not expecting this, you can safely ignore this email.",
+    ],
+    button: {
+      label: "Confirm Email Address",
+      url: `${WEB_BASE_URL}/verify-email-change?token=${encodeURIComponent(changeToken)}`,
+    },
+  });
+
+/**
+ * Warn the current address that someone asked to move the account elsewhere. Sent as
+ * soon as the change is requested, so the owner can act before it takes effect.
+ */
+const sendEmailChangeRequestedEmail = async ({ toEmail, name, newEmail }) =>
+  sendNotificationEmail("email change requested", {
+    toEmail,
+    name,
+    subject: `A request to change your ${PRODUCT_NAME} email address`,
+    heading: "Email address change requested",
+    lines: [
+      `Someone asked to change the email address on your ${PRODUCT_NAME} account to ${newEmail}.`,
+      "The change only happens once that address is confirmed. Your account still uses this address.",
+      "If you made this request, no action is needed.",
+      "If you did not, reset your password immediately: whoever asked for this has access to your account.",
+    ],
+    button: {
+      label: "Reset your password",
+      url: `${WEB_BASE_URL}/forgot-password`,
+    },
+  });
+
+/**
+ * Tell the user their sign-in email changed. Sent to the old address as well as the
+ * new one, because the old address is the one an attacker would be locking out.
+ */
+const sendEmailChangedEmail = async ({ toEmail, name, previousEmail, newEmail }) =>
+  sendNotificationEmail("email changed", {
+    toEmail,
+    name,
+    subject: `The email address on your ${PRODUCT_NAME} account was changed`,
+    heading: "Your email address was changed",
+    lines: [
+      `The email address on your ${PRODUCT_NAME} account was changed from ${previousEmail} to ${newEmail}.`,
+      "Sign in from now on with the new address.",
+      "If you did not make this change, reset your password immediately.",
+    ],
+    button: {
+      label: "Reset your password",
+      url: `${WEB_BASE_URL}/forgot-password`,
+    },
+  });
+
+/**
+ * Tell the user their account was signed in to from a device we have not seen before.
+ */
+const sendNewDeviceLoginEmail = async ({
+  toEmail,
+  name,
+  device,
+  ipAddress,
+  signedInAt,
+}) => {
+  const when = signedInAt ? formatDateTime(signedInAt) : null;
+  const details = [
+    device ? `Device: ${device}` : null,
+    ipAddress ? `IP address: ${ipAddress}` : null,
+    when ? `Time: ${when}` : null,
+  ].filter(Boolean);
+
+  return sendNotificationEmail("new device login", {
+    toEmail,
+    name,
+    subject: `New sign-in to your ${PRODUCT_NAME} account`,
+    heading: "New sign-in to your account",
+    lines: [
+      `Your ${PRODUCT_NAME} account was signed in to from a device we have not seen before.`,
+      ...details,
+      "If this was you, no action is needed.",
+      "If it was not you, reset your password immediately.",
+    ],
+    button: {
+      label: "Reset your password",
+      url: `${WEB_BASE_URL}/forgot-password`,
+    },
+  });
+};
+
+/**
+ * Confirm an account was deleted. Sent before the account is removed, because after
+ * that we no longer hold the address to send it to.
+ */
+const sendAccountDeletedEmail = async ({ toEmail, name }) =>
+  sendNotificationEmail("account deleted", {
+    toEmail,
+    name,
+    subject: `Your ${PRODUCT_NAME} account has been deleted`,
+    heading: "Your account has been deleted",
+    lines: [
+      `Your ${PRODUCT_NAME} account, your chat history and any active subscription have been deleted. Your subscription will not be charged again.`,
+      "If you did not request this, contact us by replying to this email.",
+    ],
+  });
 
 module.exports = {
   sendVerificationEmail,
   sendPasswordResetEmail,
+  sendPaymentMethodAddedEmail,
+  sendSubscriptionChangedEmail,
+  sendSubscriptionCancelledEmail,
+  sendSubscriptionEndedEmail,
+  sendPasswordChangedEmail,
+  sendEmailChangeVerificationEmail,
+  sendEmailChangeRequestedEmail,
+  sendEmailChangedEmail,
+  sendNewDeviceLoginEmail,
+  sendAccountDeletedEmail,
 };

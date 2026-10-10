@@ -1,5 +1,5 @@
 const express = require('express');
-const { signup, login, googleSignIn, logout, verifyEmailAddress, resendVerification, forgotPassword, resetPassword } = require('../controllers/authController');
+const { signup, login, googleSignIn, logout, verifyEmailAddress, verifyEmailChange, resendVerification, forgotPassword, resetPassword } = require('../controllers/authController');
 const auth = require('../middleware/authMiddleware');
 
 const router = express.Router();
@@ -31,6 +31,20 @@ router.post('/google', googleSignIn);
  * @access  Public
  */
 router.get('/verify-email', verifyEmailAddress);
+
+/**
+ * @route   GET /api/auth/verify-email-change
+ * @desc    Confirm a change of sign-in address using the token sent to the new address
+ * @access  Public
+ */
+router.get('/verify-email-change', verifyEmailChange);
+
+/**
+ * @route   POST /api/auth/verify-email-change
+ * @desc    Same confirmation for frontends that read the token and post it
+ * @access  Public
+ */
+router.post('/verify-email-change', verifyEmailChange);
 
 /**
  * @route   POST /api/auth/resend-verification

@@ -18,8 +18,10 @@ const app = express();
 app.use(helmet());
 app.use(cors());
 
-// cPanel/Apache usually sits in front of Node and forwards the client IP.
-app.set('trust proxy', process.env.TRUST_PROXY || 1);
+// cPanel/Apache usually sits in front of Node and forwards the client IP. The value is
+// a hop count and must be a number: Express reads a string as a list of trusted proxy
+// addresses instead, and an environment variable always arrives as a string.
+app.set('trust proxy', Number(process.env.TRUST_PROXY) || 1);
 
 // Rate limiting
 const limiter = rateLimit({

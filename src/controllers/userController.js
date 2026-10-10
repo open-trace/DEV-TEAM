@@ -15,6 +15,13 @@ const {
   normalizeProfession
 } = require('../utils/validators');
 
+// Service messages are written as standalone sentences, so they start with a capital.
+// Joined onto the end of another sentence they read better in lower case.
+const lowercaseFirst = (message) =>
+  typeof message === 'string' && message
+    ? `${message.charAt(0).toLowerCase()}${message.slice(1)}`
+    : message;
+
 /**
  * Get current user's profile
  * @route GET /api/users/me
@@ -54,8 +61,9 @@ exports.updateProfile = async (req, res) => {
       return res.status(400).json({ error: 'Name must be between 2 and 50 characters' });
     }
 
-    // Validate email if provided
-    if (email !== undefined && !isValidEmail(email)) {
+    // Validate email if provided. The type check matters because the value is trimmed
+    // below, and a client can send anything, including a list that reads as valid.
+    if (email !== undefined && (typeof email !== 'string' || !isValidEmail(email.trim()))) {
       return res.status(400).json({ error: 'Invalid email format' });
     }
 
@@ -91,18 +99,40 @@ exports.updateProfile = async (req, res) => {
       }
     }
 
-    // Update user profile
+    // Update user profile. Email is handled separately below: it only moves once the
+    // new address has been confirmed, so it cannot be saved here with the rest.
     const updatedUser = await authService.updateUser(userId, {
       name,
-      email,
       password,
       organization,
       profession: canonicalProfession,
       intendedUsage
     });
-    
+
     if (!updatedUser) {
-      return res.status(400).json({ error: 'Email already exists' });
+      return res.status(400).json({ error: 'Failed to update profile' });
+    }
+
+    // A new address starts a confirmation, and the response says so rather than
+    // pretending the address has already changed.
+    if (email !== undefined && email.trim().toLowerCase() !== updatedUser.email.toLowerCase()) {
+      const emailChange = await authService.requestEmailChange(userId, email);
+
+      if (!emailChange.success) {
+        // The rest of the profile was saved a moment ago, so the message says so. A
+        // client that shows this text as it is then tells the user the whole story.
+        return res.status(400).json({
+          ...updatedUser,
+          error: `Your other changes were saved, but the email address could not be changed: ${lowercaseFirst(emailChange.message)}`
+        });
+      }
+
+      return res.status(200).json({
+        ...updatedUser,
+        emailChangePending: true,
+        pendingEmail: email.trim().toLowerCase(),
+        message: emailChange.message
+      });
     }
 
     res.status(200).json(updatedUser);

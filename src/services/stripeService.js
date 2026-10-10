@@ -1,6 +1,12 @@
 const stripe = require('stripe')(process.env.STRIPE_SECRET_KEY);
 const prisma = require('../utils/prismaClient');
 const subscriptionService = require('./subscriptionService');
+const {
+  sendSubscriptionChangedEmail,
+  sendSubscriptionCancelledEmail,
+  sendSubscriptionEndedEmail,
+  sendPaymentMethodAddedEmail
+} = require('./emailService');
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -221,6 +227,39 @@ const getOrCreateStripePrice = async (planType, billingOption) => {
   return price.id;
 };
 
+/**
+ * Look up the address to notify about a billing change.
+ * @param {string} userId - User ID
+ * @returns {object|null} { email, name }, or null if the user is gone
+ */
+const getUserContact = async (userId) =>
+  prisma.user.findUnique({
+    where: { id: userId },
+    select: { email: true, name: true }
+  });
+
+/**
+ * Tell the account owner their plan changed. Billing changes are security-relevant,
+ * so the owner hears about every one of them.
+ * @param {object} subscription - Local subscription record after the change
+ */
+const notifySubscriptionChanged = async (subscription) => {
+  const user = await getUserContact(subscription.userId);
+
+  if (!user?.email) {
+    return;
+  }
+
+  await sendSubscriptionChangedEmail({
+    toEmail: user.email,
+    name: user.name,
+    planType: subscription.planType,
+    price: Number(subscription.price),
+    billingFrequency: subscription.billingFrequency,
+    renewalDate: subscription.renewalDate
+  });
+};
+
 const getSubscriptionPlanDetails = async (stripeSubscription) => {
   const subscriptionItem = stripeSubscription?.items?.data?.[0];
   const priceRef = subscriptionItem?.price;
@@ -278,7 +317,7 @@ const activateSubscriptionFromStripePlan = async (subscription, stripeSubscripti
     getFallbackRenewalDate(billingOption)
   );
 
-  return prisma.subscription.update({
+  const activatedSubscription = await prisma.subscription.update({
     where: { id: subscription.id },
     data: {
       planType: planDetails.planType,
@@ -295,6 +334,20 @@ const activateSubscriptionFromStripePlan = async (subscription, stripeSubscripti
       updatedAt: new Date()
     }
   });
+
+  // Only a real change is worth an email. This function also runs when a webhook
+  // re-activates a subscription that is already on the same plan, and the owner does
+  // not need to be told their plan changed when nothing about it did.
+  const planChanged =
+    subscription.planType !== activatedSubscription.planType ||
+    subscription.billingFrequency !== activatedSubscription.billingFrequency ||
+    Number(subscription.price) !== Number(activatedSubscription.price);
+
+  if (planChanged) {
+    await notifySubscriptionChanged(activatedSubscription);
+  }
+
+  return activatedSubscription;
 };
 
 /**
@@ -378,6 +431,41 @@ const revertSubscriptionToFree = async (subscription, expiryDate) => {
     }
   });
 };
+
+/**
+ * Read a subscription from Stripe, treating one that no longer exists there as absent
+ * rather than as an error. Our record can outlive the Stripe object it points at.
+ * @param {string} stripeSubscriptionId - Stripe subscription ID
+ * @param {object} options - Options passed to Stripe (e.g. expand)
+ * @returns {object|null} Stripe subscription, or null if it is gone
+ */
+const retrieveStripeSubscription = async (stripeSubscriptionId, options = {}) => {
+  try {
+    return await stripe.subscriptions.retrieve(stripeSubscriptionId, options);
+  } catch (error) {
+    if (error?.code === 'resource_missing') {
+      return null;
+    }
+
+    throw error;
+  }
+};
+
+/**
+ * Forget the Stripe subscription recorded against an account, leaving the plan itself
+ * untouched. Used when that subscription was never paid for, so the next plan change
+ * starts a new payment instead of editing a subscription nobody ever bought.
+ * @param {string} userId - User ID
+ * @returns {object} Updated local subscription
+ */
+const clearStripeSubscriptionId = async (userId) =>
+  prisma.subscription.update({
+    where: { userId },
+    data: {
+      stripeSubscriptionId: null,
+      updatedAt: new Date()
+    }
+  });
 
 /**
  * Create a Stripe customer and subscription
@@ -564,6 +652,17 @@ exports.cancelStripeSubscription = async (userId) => {
       // Stripe ended this subscription immediately, so drop straight back to Free.
       await revertSubscriptionToFree(subscription, expiresAt);
 
+      const pastDueUser = await getUserContact(userId);
+      if (pastDueUser?.email) {
+        await sendSubscriptionCancelledEmail({
+          toEmail: pastDueUser.email,
+          name: pastDueUser.name,
+          planType: subscription.planType,
+          expiresAt,
+          endsImmediately: true
+        });
+      }
+
       return {
         cancelAtPeriodEnd: false,
         expiresAt
@@ -617,6 +716,16 @@ exports.cancelStripeSubscription = async (userId) => {
       }
     });
 
+    const cancellingUser = await getUserContact(userId);
+    if (cancellingUser?.email) {
+      await sendSubscriptionCancelledEmail({
+        toEmail: cancellingUser.email,
+        name: cancellingUser.name,
+        planType: subscription.planType,
+        expiresAt
+      });
+    }
+
     return {
       cancelAtPeriodEnd: true,
       expiresAt
@@ -665,6 +774,116 @@ exports.cancelSubscriptionForAccountDeletion = async (userId) => {
 
     throw error;
   }
+};
+
+/**
+ * Start payment for a plan the account has not bought yet: create the Stripe
+ * subscription and hand the card form back to the frontend. The local plan is left
+ * exactly as it is, because only a confirmed payment may change it.
+ * @param {object} subscription - Local subscription record (no live Stripe subscription)
+ * @param {string} newPlanType - Plan the user is buying
+ * @param {object} billingOption - Billing option for that plan
+ * @param {string} currentBillingFrequency - Billing frequency of the current plan
+ * @returns {object} Pending payment details, or the activated subscription when
+ *                   Stripe settled the invoice without a payment
+ */
+const startSubscriptionPayment = async ({
+  subscription,
+  newPlanType,
+  billingOption,
+  currentBillingFrequency
+}) => {
+  const { userId } = subscription;
+
+  // Get user email for Stripe customer creation
+  const user = await prisma.user.findUnique({
+    where: { id: userId }
+  });
+
+  if (!user || !user.email) {
+    throw new Error('User or user email not found');
+  }
+
+  const userEmail = user.email;
+
+  // Create Stripe customer and subscription
+  let stripeCustomerId;
+
+  if (subscription.stripeCustomerId) {
+    stripeCustomerId = subscription.stripeCustomerId;
+  } else {
+    const customer = await stripe.customers.create({
+      email: userEmail,
+      metadata: {
+        userId,
+        planType: newPlanType,
+        billingFrequency: billingOption.billingFrequency
+      }
+    });
+    stripeCustomerId = customer.id;
+  }
+
+  const priceId = await getOrCreateStripePrice(newPlanType, billingOption);
+
+  // Create Stripe subscription
+  const stripeSubscription = await stripe.subscriptions.create({
+    customer: stripeCustomerId,
+    items: [{ price: priceId }],
+    payment_behavior: 'default_incomplete',
+    payment_settings: {
+      save_default_payment_method: 'on_subscription'
+    },
+    expand: ['latest_invoice.payment_intent', 'latest_invoice.confirmation_secret']
+  });
+  const stripeSubscriptionId = stripeSubscription.id;
+
+  // Nothing left to pay (e.g. the credit balance covered the invoice): Stripe activates
+  // the subscription itself and never creates a PaymentIntent.
+  if (isSubscriptionSettledWithoutPayment(stripeSubscription)) {
+    const activatedSubscription = await activateSettledSubscription(
+      userId,
+      stripeCustomerId,
+      stripeSubscriptionId
+    );
+
+    return {
+      status: 'updated',
+      subscription: activatedSubscription
+    };
+  }
+
+  // Get payment details
+  const paymentDetails =
+    (await resolvePaymentDetailsFromInvoice(stripeSubscription.latest_invoice)) ||
+    (await waitForSubscriptionPaymentDetails(stripeSubscriptionId));
+
+  if (!paymentDetails?.clientSecret) {
+    throw new Error('Stripe did not create invoice payment details');
+  }
+
+  // Keep the current plan active until Stripe confirms the paid invoice.
+  await prisma.subscription.update({
+    where: { userId },
+    data: {
+      stripeCustomerId,
+      stripeSubscriptionId,
+      updatedAt: new Date()
+    }
+  });
+
+  return {
+    status: 'pending_payment',
+    currentPlanType: subscription.planType,
+    currentPrice: subscription.price,
+    currentBillingFrequency,
+    pendingPlanType: newPlanType,
+    pendingBillingFrequency: billingOption.billingFrequency,
+    pendingPrice: billingOption.price,
+    stripeSubscriptionId,
+    clientSecret: paymentDetails.clientSecret,
+    paymentIntentId: paymentDetails.paymentIntentId,
+    publishableKey: process.env.STRIPE_PUBLISHABLE_KEY
+  };
 };
 
 /**
@@ -721,110 +940,102 @@ exports.upgradeSubscription = async (userId, newPlanType, billingFrequency = nul
 
     // CASE 1: No live Stripe subscription exists yet - create one
     if (!subscription.stripeSubscriptionId) {
-      // Get user email for Stripe customer creation
-      const user = await prisma.user.findUnique({
-        where: { id: userId }
+      return startSubscriptionPayment({
+        subscription,
+        newPlanType,
+        billingOption,
+        currentBillingFrequency
       });
+    }
 
-      if (!user || !user.email) {
-        throw new Error('User or user email not found');
+    // A recorded Stripe subscription id is not proof that anything was paid for: the
+    // previous attempt may have been abandoned at the card form, which leaves an unpaid
+    // subscription behind. Editing one of those used to hand out the plan for free, so
+    // ask Stripe what state it is really in before treating it as a live subscription.
+    const existingStripeSubscription = await retrieveStripeSubscription(
+      subscription.stripeSubscriptionId,
+      {
+        expand: [
+          'latest_invoice.payment_intent',
+          'latest_invoice.confirmation_secret',
+          'items.data.price.product'
+        ]
       }
+    );
 
-      const userEmail = user.email;
+    // Gone from Stripe, cancelled, or an unpaid attempt Stripe has given up on. There is
+    // nothing left to edit, so buy the plan from scratch.
+    if (
+      !existingStripeSubscription ||
+      existingStripeSubscription.status === 'canceled' ||
+      existingStripeSubscription.status === 'incomplete_expired'
+    ) {
+      const clearedSubscription = await clearStripeSubscriptionId(userId);
 
-      // Create Stripe customer and subscription
-      let stripeCustomerId;
-
-      if (subscription.stripeCustomerId) {
-        stripeCustomerId = subscription.stripeCustomerId;
-      } else {
-        const customer = await stripe.customers.create({
-          email: userEmail,
-          metadata: {
-            userId,
-            planType: newPlanType,
-            billingFrequency: billingOption.billingFrequency
-          }
-        });
-        stripeCustomerId = customer.id;
-      }
-
-      const priceId = await getOrCreateStripePrice(newPlanType, billingOption);
-
-      // Create Stripe subscription
-      const stripeSubscription = await stripe.subscriptions.create({
-        customer: stripeCustomerId,
-        items: [{ price: priceId }],
-        payment_behavior: 'default_incomplete',
-        payment_settings: {
-          save_default_payment_method: 'on_subscription'
-        },
-        expand: ['latest_invoice.payment_intent', 'latest_invoice.confirmation_secret']
+      return startSubscriptionPayment({
+        subscription: clearedSubscription,
+        newPlanType,
+        billingOption,
+        currentBillingFrequency
       });
-      const stripeSubscriptionId = stripeSubscription.id;
+    }
 
-      // Nothing left to pay (e.g. the credit balance covered the invoice): Stripe activates
-      // the subscription itself and never creates a PaymentIntent.
-      if (isSubscriptionSettledWithoutPayment(stripeSubscription)) {
-        const activatedSubscription = await activateSettledSubscription(
-          userId,
-          stripeCustomerId,
-          stripeSubscriptionId
-        );
+    // CASE 2: An unpaid subscription is still waiting for its first payment.
+    if (existingStripeSubscription.status === 'incomplete') {
+      const unpaidPlan = await getSubscriptionPlanDetails(existingStripeSubscription);
+      const isSamePlanAsUnpaidAttempt =
+        unpaidPlan?.planType === newPlanType &&
+        (unpaidPlan.billingFrequency || DEFAULT_BILLING_FREQUENCY) ===
+          billingOption.billingFrequency;
+
+      // Same plan: send the user back to the card form for the attempt already open,
+      // rather than repeating the charge or handing over the plan unpaid.
+      if (isSamePlanAsUnpaidAttempt) {
+        const paymentDetails =
+          (await resolvePaymentDetailsFromInvoice(existingStripeSubscription.latest_invoice)) ||
+          (await waitForSubscriptionPaymentDetails(existingStripeSubscription.id));
+
+        if (!paymentDetails?.clientSecret) {
+          throw new Error('Stripe did not create invoice payment details');
+        }
 
         return {
-          status: 'updated',
-          subscription: activatedSubscription
+          status: 'pending_payment',
+          currentPlanType: subscription.planType,
+          currentPrice: subscription.price,
+          currentBillingFrequency,
+          pendingPlanType: newPlanType,
+          pendingBillingFrequency: billingOption.billingFrequency,
+          pendingPrice: newPrice,
+          stripeSubscriptionId: existingStripeSubscription.id,
+          clientSecret: paymentDetails.clientSecret,
+          paymentIntentId: paymentDetails.paymentIntentId,
+          publishableKey: process.env.STRIPE_PUBLISHABLE_KEY
         };
       }
 
-      // Get payment details
-      const paymentDetails =
-        (await resolvePaymentDetailsFromInvoice(stripeSubscription.latest_invoice)) ||
-        (await waitForSubscriptionPaymentDetails(stripeSubscriptionId));
+      // Different plan: Stripe refuses to reprice an unpaid subscription, so abandon it
+      // and start a fresh payment for the plan the user actually wants.
+      await stripe.subscriptions.cancel(existingStripeSubscription.id);
+      const clearedSubscription = await clearStripeSubscriptionId(userId);
 
-      if (!paymentDetails?.clientSecret) {
-        throw new Error('Stripe did not create invoice payment details');
-      }
-
-      // Keep the current Free plan active until Stripe confirms the paid invoice.
-      await prisma.subscription.update({
-        where: { userId },
-        data: {
-          stripeCustomerId,
-          stripeSubscriptionId,
-          updatedAt: new Date()
-        }
+      return startSubscriptionPayment({
+        subscription: clearedSubscription,
+        newPlanType,
+        billingOption,
+        currentBillingFrequency
       });
-
-      return {
-        status: 'pending_payment',
-        currentPlanType: subscription.planType,
-        currentPrice: subscription.price,
-        currentBillingFrequency,
-        pendingPlanType: newPlanType,
-        pendingBillingFrequency: billingOption.billingFrequency,
-        pendingPrice: newPrice,
-        stripeSubscriptionId,
-        clientSecret: paymentDetails.clientSecret,
-        paymentIntentId: paymentDetails.paymentIntentId,
-        publishableKey: process.env.STRIPE_PUBLISHABLE_KEY
-      };
     }
 
-    // CASE 2: A live Stripe subscription exists - edit it in place
+    // CASE 3: A live, paid Stripe subscription exists - edit it in place
     const priceId = await getOrCreateStripePrice(newPlanType, billingOption);
-
-    const currentStripeSubscription = await stripe.subscriptions.retrieve(
-      subscription.stripeSubscriptionId
-    );
 
     const stripeSubscription = await stripe.subscriptions.update(
       subscription.stripeSubscriptionId,
       {
         items: [
           {
-            id: currentStripeSubscription.items.data[0].id,
+            id: existingStripeSubscription.items.data[0].id,
             price: priceId
           }
         ],
@@ -878,6 +1089,8 @@ exports.upgradeSubscription = async (userId, newPlanType, billingFrequency = nul
       }
     });
 
+    await notifySubscriptionChanged(updatedSubscription);
+
     return {
       status: 'updated',
       subscription: updatedSubscription
@@ -909,6 +1122,8 @@ exports.handleWebhookEvent = async (event) => {
       await handleSubscriptionUpdated(event);
     } else if (type === 'customer.subscription.deleted') {
       await handleSubscriptionDeleted(event);
+    } else if (type === 'payment_method.attached') {
+      await handlePaymentMethodAttached(event);
     } else {
       console.log(`Unhandled event type: ${type}`);
     }
@@ -1088,6 +1303,26 @@ const handleSubscriptionUpdated = async (event) => {
     return;
   }
 
+  // Stripe has given up on a first payment that was never made, so this subscription
+  // buys nothing. Forget it, or a later plan change would try to edit a dead record.
+  if (updatedSub.status === 'incomplete_expired') {
+    if (subscription.planType !== 'Free') {
+      console.warn(
+        `Unpaid subscription expired while the account was on a paid plan: ${subscription.userId}`
+      );
+    }
+
+    await prisma.subscription.update({
+      where: { id: subscription.id },
+      data: {
+        stripeSubscriptionId: null,
+        updatedAt: new Date()
+      }
+    });
+    console.log(`Unpaid subscription expired, Stripe id cleared: ${subscription.userId}`);
+    return;
+  }
+
   const currentPeriodEnd = getCurrentPeriodEndDate(updatedSub, subscription.renewalDate);
 
   const expiryDate = currentPeriodEnd
@@ -1173,6 +1408,21 @@ const handleSubscriptionDeleted = async (event) => {
     return;
   }
 
+  // An account still on Free never left it, so this is an abandoned upgrade attempt
+  // ending, not a paid plan expiring. Only forget the Stripe subscription: reverting
+  // would reset the month's usage counters and hand out a fresh Free allowance.
+  if (subscription.planType === 'Free') {
+    await prisma.subscription.update({
+      where: { id: subscription.id },
+      data: {
+        stripeSubscriptionId: null,
+        updatedAt: new Date()
+      }
+    });
+    console.log(`Unpaid upgrade attempt ended, Stripe id cleared: ${subscription.userId}`);
+    return;
+  }
+
   // No status guard needed: the lookup above is by stripeSubscriptionId, which this
   // revert clears, so a redelivered webhook finds no row and returns early by itself.
   const expiresAt = deletedSub.ended_at
@@ -1181,6 +1431,43 @@ const handleSubscriptionDeleted = async (event) => {
 
   await revertSubscriptionToFree(subscription, expiresAt);
   console.log(`Subscription ended, reverted to Free: ${subscription.userId}`);
+
+  const user = await getUserContact(subscription.userId);
+  if (user?.email) {
+    await sendSubscriptionEndedEmail({ toEmail: user.email, name: user.name });
+  }
+};
+
+// Helper: Handle payment_method.attached (a card was saved on the account)
+const handlePaymentMethodAttached = async (event) => {
+  const paymentMethod = event.data.object;
+  const stripeCustomerId = getStripeId(paymentMethod.customer);
+
+  if (!stripeCustomerId) {
+    return;
+  }
+
+  const subscription = await prisma.subscription.findUnique({
+    where: { stripeCustomerId }
+  });
+
+  if (!subscription) {
+    return;
+  }
+
+  const user = await getUserContact(subscription.userId);
+
+  if (!user?.email) {
+    return;
+  }
+
+  await sendPaymentMethodAddedEmail({
+    toEmail: user.email,
+    name: user.name,
+    cardBrand: paymentMethod.card?.brand,
+    last4: paymentMethod.card?.last4
+  });
+  console.log(`Payment method added notification sent: ${subscription.userId}`);
 };
 
 /**

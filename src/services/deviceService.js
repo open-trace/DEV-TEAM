@@ -64,20 +64,16 @@ const describeDevice = (userAgent) => {
 };
 
 /**
- * Pull the client's IP from the request. Behind cPanel's proxy the real address is in
- * x-forwarded-for, whose first entry is the original client.
+ * Pull the client's IP from the request.
+ *
+ * Express resolves this from x-forwarded-for using the `trust proxy` setting in
+ * server.js, the same value the rate limiter counts against. Reading the header here
+ * instead would also believe an address a visitor invented, so leave it to Express.
+ *
  * @param {object} req - Express request
  * @returns {string|null} Client IP
  */
-const getClientIp = (req) => {
-  const forwarded = req.headers['x-forwarded-for'];
-
-  if (typeof forwarded === 'string' && forwarded.trim()) {
-    return forwarded.split(',')[0].trim();
-  }
-
-  return req.ip || null;
-};
+const getClientIp = (req) => req.ip || null;
 
 /**
  * Record the device behind a successful login and alert the owner about a new one.

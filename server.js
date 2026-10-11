@@ -41,6 +41,17 @@ app.use('/api/payments/webhooks/stripe', express.raw({ type: 'application/json' 
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 
+// Express 5 leaves req.body undefined when a request carries no body at all, so every
+// controller that reads fields out of it would crash into a 500 instead of answering
+// with its own 400. Default it once here, except on the Stripe webhook, whose raw
+// Buffer body must survive untouched for signature verification.
+app.use((req, res, next) => {
+  if (req.body === undefined) {
+    req.body = {};
+  }
+  next();
+});
+
 // Health check route
 app.get('/health', (req, res) => {
   res.status(200).json({ status: 'OK', message: 'Server is running' });

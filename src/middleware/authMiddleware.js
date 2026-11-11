@@ -1,5 +1,6 @@
 const { verifyToken, isTokenBlacklisted } = require('../utils/tokenUtils');
 const prisma = require('../utils/prismaClient');
+const { isGuestUser, isGuestAccessEnabled } = require('../services/guestService');
 
 // Routes a user without a country is still allowed to reach, so social-login
 // users can complete their profile (and log out) before the gate lets them in.
@@ -70,11 +71,20 @@ const auth = async (req, res, next) => {
     // Get user from database
     const user = await prisma.user.findUnique({
       where: { id: decoded.userId },
-      select: { id: true, email: true, name: true, country: true, termsAcceptedAt: true }
+      select: { id: true, email: true, name: true, country: true, termsAcceptedAt: true, provider: true }
     });
 
     if (!user) {
       return res.status(401).json({ error: 'User not found' });
+    }
+
+    // Guest gate: turning the test link off must also cut off guests who are
+    // already in, not just stop new ones, so check the switch on every request.
+    if (isGuestUser(user) && !isGuestAccessEnabled()) {
+      return res.status(401).json({
+        error: 'This test access has ended. Please sign up to keep using Ask ADZA.',
+        code: 'GUEST_ACCESS_DISABLED'
+      });
     }
 
     // Country gate: users without a country (e.g. new social-login users) must

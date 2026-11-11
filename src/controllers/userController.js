@@ -1,4 +1,5 @@
 const authService = require('../services/authService');
+const { isGuestUser } = require('../services/guestService');
 const {
   getUserSettings,
   updateUserSettings,
@@ -53,6 +54,15 @@ exports.updateProfile = async (req, res) => {
   try {
     const { name, email, password, organization, intendedUsage } = req.body;
     const userId = req.user.id;
+
+    // Guest accounts from the test link stay guests: giving one an email or a
+    // password would quietly turn a throwaway account into a real one.
+    if (isGuestUser(req.user) && (email !== undefined || password !== undefined)) {
+      return res.status(403).json({
+        error: 'Guest accounts cannot change their email or password. Please sign up for a full account.',
+        code: 'GUEST_ACTION_NOT_ALLOWED'
+      });
+    }
     // The frontend labels this field "Role / Profession", so accept either name.
     const profession = req.body.profession !== undefined ? req.body.profession : req.body.role;
 

@@ -7,6 +7,7 @@ const {
   isValidIntendedUsage,
   validateAcknowledgements
 } = require('../utils/validators');
+const { isGuestUser } = require('./guestService');
 
 const prisma = new PrismaClient();
 
@@ -219,16 +220,19 @@ const onboardingSelect = {
  */
 const getUserProfile = async (userId) => {
   try {
-    const user = await prisma.user.findUnique({
+    const record = await prisma.user.findUnique({
       where: { id: userId },
-      select: onboardingSelect
+      select: { ...onboardingSelect, provider: true }
     });
 
-    if (!user) {
+    if (!record) {
       return { success: false, message: 'User not found' };
     }
 
-    return { success: true, user };
+    // Report guest accounts (from the test link) as a plain flag, so the frontend
+    // can tell after a refresh, without exposing the provider column itself.
+    const { provider, ...profile } = record;
+    return { success: true, user: { ...profile, isGuest: isGuestUser({ provider }) } };
   } catch (error) {
     console.error('Get profile error:', error);
     return { success: false, message: 'Failed to retrieve profile' };

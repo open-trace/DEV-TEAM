@@ -1,4 +1,5 @@
 const nodemailer = require("nodemailer");
+const { isGuestEmail } = require("./guestService");
 
 let transporterPromise = null;
 
@@ -176,6 +177,12 @@ ${htmlLines}${htmlButton}
  * Send one email and log the Ethereal preview link in development.
  */
 const sendEmail = async ({ toEmail, subject, heading, name, lines, button }) => {
+  // Guest accounts from the test link have placeholder addresses nobody reads.
+  // Every email goes through here, so this one check covers all of them.
+  if (isGuestEmail(toEmail)) {
+    return { info: null, previewUrl: null, skipped: true };
+  }
+
   const transporter = await getTransporter();
   const { html, text } = renderEmail({ heading, name, lines, button });
 

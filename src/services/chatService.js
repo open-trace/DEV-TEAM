@@ -4,7 +4,7 @@ const { askAI, deleteSession, isSessionLikelyExpired, submitFeedback } = require
 const subscriptionService = require('./subscriptionService');
 
 // Perspectives an answer can be written from. Mirrors the RAG's category enum.
-const VALID_PERSPECTIVES = ['Government', 'NGOs', 'Agribusinesses', 'Farmers'];
+const VALID_PERSPECTIVES = ['Government', 'NGOs', 'Agribusinesses', 'Farmers', 'Research'];
 
 // How many prior turns to replay when the RAG's session memory has expired.
 const HISTORY_LIMIT = 20;
@@ -193,7 +193,7 @@ exports.getChatWithMessages = async (chatId, userId) => {
  * Send a message in a chat and get AI response
  * @param {string} userId - User's ID
  * @param {string} message - User's message
- * @param {string|undefined} perspective - Optional perspective for Free and Integrated users (Government, NGOs, Agribusinesses, Farmers)
+ * @param {string|undefined} perspective - Optional perspective for Free and Integrated users (Government, NGOs, Agribusinesses, Farmers, Research)
  * @returns {object} Chat with messages
  */
 exports.sendMessage = async (userId, message, perspective = null) => {

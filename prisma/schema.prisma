@@ -70,7 +70,7 @@ model LoginDevice {
 model Subscription {
   id                    String   @id @default(cuid())
   userId                String   @unique
-  planType              String   // "Free", "Farmers", "Government", "NGOs", "Agribusinesses", "Integrated"
+  planType              String   // "Free", "Farmers", "Government", "Research", "NGOs", "Agribusinesses", "Integrated"
   billingFrequency      String   @default("monthly") // "monthly", "quarterly", "yearly"
   price                 Float    // Amount charged for the selected billing frequency
   status                String   @default("pending") // "pending", "active", "past_due", "cancelled", "expired"
@@ -103,7 +103,7 @@ model Subscription {
 model Chat {
   id          String    @id @default(cuid())
   title       String?
-  category    String?   // User type: Government, NGOs, Agribusinesses, Farmers
+  category    String?   // User type: Government, NGOs, Agribusinesses, Farmers, Research
   userId      String
   archived    Boolean   @default(false)   // Archive status
   isShared    Boolean   @default(false)   // Share status
@@ -127,7 +127,7 @@ model Message {
   chatId    String
   role      String   // "user" or "assistant"
   content   String   @db.LongText
-  category  String?  // Category/perspective used for this message (Government, NGOs, Agribusinesses, Farmers, Integrated)
+  category  String?  // Category/perspective used for this message (Government, NGOs, Agribusinesses, Farmers, Research)
   metadata  Json?    // For storing additional data (context type, timestamps, etc.)
   createdAt DateTime @default(now())
 

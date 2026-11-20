@@ -16,6 +16,7 @@ const PLAN_QUERY_PATHS = {
   Free: "/query/free",
   Farmers: "/query/farmers",
   Government: "/query/government",
+  Research: "/query/research",
   NGOs: "/query/ngos",
   Agribusinesses: "/query/agribusinesses",
   Integrated: "/query/integrated",
@@ -195,7 +196,7 @@ exports.askAI = async ({
       citations: Array.isArray(data.citations) ? data.citations : [],
       // Confidence signal (band, score, explanation) returned on every answer.
       acf: data.acf ?? null,
-      // Downloadable exports, populated on Agribusinesses/Integrated when the
+      // Downloadable exports, populated on Research/Agribusinesses/Integrated when the
       // user asked for one. Empty for every other plan.
       artifacts: Array.isArray(data.artifacts) ? data.artifacts : [],
       usage: normalizeTokenUsage(data.usage),

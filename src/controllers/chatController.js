@@ -24,7 +24,7 @@ const validatePerspective = (perspective, planType) => {
     return null;
   }
 
-  // Paid single-perspective plans (Farmers, Government, NGOs, Agribusinesses)
+  // Paid single-perspective plans (Farmers, Government, Research, NGOs, Agribusinesses)
   // can only use their own
   if (planType !== perspective) {
     return {

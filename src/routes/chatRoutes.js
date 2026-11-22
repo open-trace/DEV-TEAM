@@ -39,7 +39,7 @@ router.post('/messages/:messageId/feedback', auth, submitMessageFeedback);
 
 /**
  * @route   GET /api/chats/messages/:messageId/artifacts/:artifactId/download
- * @desc    Download an export (CSV/chart/DOCX/PDF) attached to an AI answer
+ * @desc    Get a fresh download link for an export (CSV/chart/DOCX/PDF) attached to an AI answer
  * @access  Protected (requires authentication)
  */
 router.get('/messages/:messageId/artifacts/:artifactId/download', auth, downloadMessageArtifact);

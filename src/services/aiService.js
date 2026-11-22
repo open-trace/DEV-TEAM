@@ -286,7 +286,8 @@ exports.submitFeedback = async ({ traceId, score, comment = null }) => {
  * @param {object} params
  * @param {string} params.artifactId - `id` from the answer's artifacts
  * @param {string} params.filename - `filename` from the same artifact
- * @returns {string|null} Fresh signed URL, or null if the file no longer exists
+ * @returns {{url: string, expiresInSeconds: number|null}|null} Fresh signed
+ *   URL and how long it lasts, or null if the file no longer exists
  */
 exports.refreshArtifactUrl = async ({ artifactId, filename }) => {
   try {
@@ -299,7 +300,12 @@ exports.refreshArtifactUrl = async ({ artifactId, filename }) => {
       }
     );
 
-    return response.data?.url ?? null;
+    const url = response.data?.url;
+    if (!url) {
+      return null;
+    }
+
+    return { url, expiresInSeconds: response.data.expires_in_seconds ?? null };
   } catch (error) {
     if (!error.response) {
       throw error;

@@ -450,7 +450,8 @@ exports.submitMessageFeedback = async (messageId, userId, score, comment = null)
  * @param {string} messageId - Message the export belongs to
  * @param {string} artifactId - Artifact id from the answer's metadata
  * @param {string} userId - User's ID (for authorization)
- * @returns {{url: string|null, expired: boolean}|null} Null if not found/unauthorized
+ * @returns {{url: string, filename: string, expiresInSeconds: number|null}|{expired: true}|null}
+ *   Fresh link, `{ expired: true }` if the file is gone, or null if not found/unauthorized
  */
 exports.getMessageArtifact = async (messageId, artifactId, userId) => {
   // Match through the owning chat so exports stay private to their owner
@@ -468,12 +469,20 @@ exports.getMessageArtifact = async (messageId, artifactId, userId) => {
     return null;
   }
 
-  const url = await refreshArtifactUrl({
+  const fresh = await refreshArtifactUrl({
     artifactId: artifact.id,
     filename: artifact.filename
   });
 
-  return { url, expired: !url };
+  if (!fresh) {
+    return { expired: true };
+  }
+
+  return {
+    url: fresh.url,
+    filename: artifact.filename,
+    expiresInSeconds: fresh.expiresInSeconds
+  };
 };
 
 /**

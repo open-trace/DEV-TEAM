@@ -281,7 +281,7 @@ exports.submitMessageFeedback = async (req, res) => {
 };
 
 /**
- * Download an export attached to an AI answer
+ * Get a fresh download link for an export attached to an AI answer
  * @route GET /api/chats/messages/:messageId/artifacts/:artifactId/download
  * @access Protected
  */
@@ -303,8 +303,15 @@ exports.downloadMessageArtifact = async (req, res) => {
       });
     }
 
-    // Redirect to storage rather than streaming the file through this server
-    res.redirect(302, result.url);
+    // Return the link instead of redirecting to it. This route needs the
+    // Authorization header, so the app calls it with fetch/axios, and those
+    // cannot cleanly follow a redirect to another site. The app opens the url
+    // itself; the file still downloads straight from storage, not through us.
+    res.status(200).json({
+      url: result.url,
+      filename: result.filename,
+      expiresInSeconds: result.expiresInSeconds
+    });
   } catch (error) {
     if (sendAiError(res, error)) {
       return;

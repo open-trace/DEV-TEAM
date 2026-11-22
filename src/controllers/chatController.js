@@ -4,6 +4,29 @@ const subscriptionService = require('../services/subscriptionService');
 const { VALID_PERSPECTIVES } = chatService;
 
 /**
+ * Send an AI service failure to the app with the status, message and code the
+ * AI service layer attached to it (see handleRagError in aiService).
+ *
+ * @param {object} res - Express response
+ * @param {Error} error - Caught error
+ * @returns {boolean} True if the error was an AI failure and has been sent
+ */
+const sendAiError = (res, error) => {
+  if (!error.statusCode) {
+    return false; // Not an AI failure; the caller handles it
+  }
+
+  const body = { error: error.message, code: error.code };
+  if (error.retryAfter) {
+    res.set('Retry-After', String(error.retryAfter));
+    body.retryAfter = error.retryAfter;
+  }
+
+  res.status(error.statusCode).json(body);
+  return true;
+};
+
+/**
  * Check a requested perspective against what the user's plan allows.
  *
  * @param {string|undefined} perspective - Perspective from the request body
@@ -126,6 +149,9 @@ exports.sendChat = async (req, res) => {
       usage: usageResult.usage
     });
   } catch (error) {
+    if (sendAiError(res, error)) {
+      return;
+    }
     if (error.message.toLowerCase().includes('subscription')) {
       return res.status(402).json({ error: error.message }); // 402 Payment Required
     }
@@ -187,6 +213,9 @@ exports.addMessageToChat = async (req, res) => {
       usage: usageResult.usage
     });
   } catch (error) {
+    if (sendAiError(res, error)) {
+      return;
+    }
     if (error.message.toLowerCase().includes('subscription')) {
       return res.status(402).json({ error: error.message }); // 402 Payment Required
     }
@@ -240,9 +269,10 @@ exports.submitMessageFeedback = async (req, res) => {
       return res.status(400).json({ error: error.message });
     }
 
-    // Langfuse unavailable upstream - the rating is not lost, just retryable
-    if (error.message.includes('temporarily unavailable')) {
-      return res.status(503).json({ error: error.message });
+    // AI service failures, e.g. Langfuse unavailable upstream: the rating is
+    // not saved on either side, so the user can simply try again
+    if (sendAiError(res, error)) {
+      return;
     }
 
     console.error('Submit feedback error:', error);
@@ -266,16 +296,19 @@ exports.downloadMessageArtifact = async (req, res) => {
     }
 
     if (result.expired) {
-      // 410 Gone: the export was real but its download link has lapsed and
-      // cannot be renewed. Asking for the export again produces a fresh one.
+      // 410 Gone: the export was real but the file has since been removed from
+      // storage. Asking for the export again produces a fresh one.
       return res.status(410).json({
         error: 'This download has expired. Ask for the export again to get a new copy.'
       });
     }
 
     // Redirect to storage rather than streaming the file through this server
-    res.redirect(302, result.artifact.url);
+    res.redirect(302, result.url);
   } catch (error) {
+    if (sendAiError(res, error)) {
+      return;
+    }
     console.error('Download artifact error:', error);
     res.status(500).json({ error: 'Failed to download artifact' });
   }

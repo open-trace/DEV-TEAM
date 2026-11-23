@@ -200,11 +200,16 @@ exports.askAI = async ({
 
     const data = response.data || {};
 
-    // The service can return HTTP 200 with an error in the body. Treat that as a failure.
+    // A failed run comes back as HTTP 200 with `error` set. Treat it as a
+    // failure: nothing is saved or charged, and the user gets a plain retry
+    // message. The RAG's own error text is internal, so it goes to the log only.
     if (data.error) {
-      const message =
-        typeof data.error === "string" ? data.error : "AI service returned an error";
-      throw new Error(message);
+      console.error("AI API Error (query): run failed:", data.error);
+      throw appError(
+        502,
+        "AI_ERROR",
+        "Ask ADZA couldn't answer this question. Please try again."
+      );
     }
 
     return {
@@ -226,9 +231,9 @@ exports.askAI = async ({
       trace: data.trace ?? null,
     };
   } catch (error) {
-    // An error we raised ourselves (the RAG reporting a failure in a 200 body)
-    // already carries a useful message, as does a request that never got a
-    // reply at all. Only remap real HTTP error responses from the RAG.
+    // An error we raised ourselves (a failed run in a 200 body) is already
+    // labelled, and a request that never got a reply keeps its own message.
+    // Only remap real HTTP error responses from the RAG.
     if (!error.response) {
       throw error;
     }

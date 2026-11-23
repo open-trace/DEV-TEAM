@@ -8,8 +8,9 @@ const { selectPlan } = require('./subscriptionService');
  *
  * Opening the link creates a throwaway account so a potential client can use the
  * app without signing up. Guests are ordinary users as far as the rest of the
- * backend is concerned: they start on the Free plan, can switch plans through the
- * normal (Stripe test mode) payment flow, and own their own chats.
+ * backend is concerned: they start on the Free plan and own their own chats. The one
+ * difference in billing is that they switch to any plan, Free included, instantly and
+ * without Stripe, and cannot cancel (see the TEMPORARY blocks in stripeService.js).
  *
  * What marks them out is `provider: 'guest'`. That lets the few places that must
  * treat them differently (emails, account changes, the off switch) recognise them

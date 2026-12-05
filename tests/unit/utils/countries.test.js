@@ -19,3 +19,9 @@ test('returns null for empty, non-string and unrecognized country values', () =>
   assert.equal(normalizeCountry(123), null);
   assert.equal(normalizeCountry('NotARealCountry'), null);
 });
+
+test('normalizes valid ISO alpha-2 country codes to canonical English names', () => {
+  assert.equal(normalizeCountry('KE'), 'Kenya');
+  assert.equal(normalizeCountry('ke'), 'Kenya');
+  assert.equal(normalizeCountry(' KE '), 'Kenya');
+});

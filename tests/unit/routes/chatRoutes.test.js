@@ -1,0 +1,37 @@
+const { testRouteModule } = require('./routeTestUtils');
+
+testRouteModule({
+  title: 'chat routes register the expected endpoints and middleware',
+  routePath: '../../../src/routes/chatRoutes',
+  controllerRequest: '../controllers/chatController',
+  controllerNames: [
+    'sendChat',
+    'getAllChats',
+    'getChatById',
+    'addMessageToChat',
+    'deleteChat',
+    'updateChatTitle',
+    'archiveChat',
+    'unarchiveChat',
+    'shareChat',
+    'unshareChat',
+    'getSharedChat',
+    'submitMessageFeedback',
+    'downloadMessageArtifact',
+  ],
+  routes: [
+    { method: 'get', path: '/', controller: 'getAllChats', protected: true },
+    { method: 'get', path: '/:id', controller: 'getChatById', protected: true },
+    { method: 'post', path: '/', controller: 'sendChat', protected: true },
+    { method: 'post', path: '/:id/messages', controller: 'addMessageToChat', protected: true },
+    { method: 'post', path: '/messages/:messageId/feedback', controller: 'submitMessageFeedback', protected: true },
+    { method: 'get', path: '/messages/:messageId/artifacts/:artifactId/download', controller: 'downloadMessageArtifact', protected: true },
+    { method: 'post', path: '/:id/archive', controller: 'archiveChat', protected: true },
+    { method: 'post', path: '/:id/unarchive', controller: 'unarchiveChat', protected: true },
+    { method: 'post', path: '/:id/share', controller: 'shareChat', protected: true },
+    { method: 'post', path: '/:id/unshare', controller: 'unshareChat', protected: true },
+    { method: 'get', path: '/share/:shareToken', controller: 'getSharedChat' },
+    { method: 'patch', path: '/:id', controller: 'updateChatTitle', protected: true },
+    { method: 'delete', path: '/:id', controller: 'deleteChat', protected: true },
+  ],
+});

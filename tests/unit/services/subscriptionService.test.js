@@ -195,7 +195,7 @@ test('getBillingOption defaults an empty frequency to monthly', () => {
 // Plan listing and local currency pricing
 // -----------------------------------------------------------------------------
 
-test('getPlans defaults to USD and returns all six plans', async () => {
+test('getPlans defaults to USD and returns all seven plans', async () => {
   let requestedCurrency;
 
   exchangeRateHandler = async (currency) => {
@@ -211,10 +211,10 @@ test('getPlans defaults to USD and returns all six plans', async () => {
   const plans = await subscriptionService.getPlans();
 
   assert.equal(requestedCurrency, 'USD');
-  assert.equal(plans.length, 6);
+  assert.equal(plans.length, 7);
   assert.deepEqual(
     plans.map((plan) => plan.id),
-    ['Free', 'Farmers', 'Government', 'NGOs', 'Agribusinesses', 'Integrated'],
+    ['Free', 'Farmers', 'Government', 'Research', 'NGOs', 'Agribusinesses', 'Integrated'],
   );
   assert.equal(plans[1].price, 2.99);
   assert.equal(plans[1].localPrice, null);

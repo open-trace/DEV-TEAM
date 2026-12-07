@@ -700,11 +700,11 @@ test('getUserProfile returns the full onboarding profile', async () => {
 
   assert.deepEqual(findArgs, {
     where: { id: 'user-1' },
-    select: onboardingSelect,
+    select: { ...onboardingSelect, provider: true },
   });
   assert.deepEqual(result, {
     success: true,
-    user: sampleUser,
+    user: { ...sampleUser, isGuest: false },
   });
 });
 

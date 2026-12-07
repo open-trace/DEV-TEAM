@@ -1,5 +1,8 @@
 const { testRouteModule } = require('./routeTestUtils');
 
+const guestAccessLimiter = function guestAccessLimiter() {};
+const startGuestSession = function startGuestSession() {};
+
 testRouteModule({
   title: 'auth routes register the expected endpoints and middleware',
   routePath: '../../../src/routes/authRoutes',
@@ -15,7 +18,16 @@ testRouteModule({
     'forgotPassword',
     'resetPassword',
   ],
+  additionalMocks: {
+    'express-rate-limit': () => guestAccessLimiter,
+    '../controllers/guestController': { startGuestSession },
+  },
   routes: [
+    {
+      method: 'post',
+      path: '/test-access',
+      handlers: [guestAccessLimiter, startGuestSession],
+    },
     { method: 'post', path: '/signup', controller: 'signup' },
     { method: 'post', path: '/login', controller: 'login' },
     { method: 'post', path: '/google', controller: 'googleSignIn' },

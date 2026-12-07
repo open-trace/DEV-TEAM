@@ -4,6 +4,7 @@ const Module = require('node:module');
 
 const calls = {
   updateUser: [],
+  verifyCurrentPassword: [],
   requestEmailChange: [],
   deleteUser: [],
   getUserSettings: [],
@@ -14,6 +15,7 @@ const calls = {
 };
 
 const results = {
+  verifyCurrentPassword: { success: true },
   updateUser: { id: 'user-123', email: 'old@example.com', name: 'Test User' },
   requestEmailChange: { success: true, message: 'Confirmation email sent' },
   deleteUser: { success: true },
@@ -27,6 +29,11 @@ const results = {
 const errors = {};
 
 const authServiceMock = {
+  verifyCurrentPassword: async (...args) => {
+    calls.verifyCurrentPassword.push(args);
+    if (errors.verifyCurrentPassword) throw errors.verifyCurrentPassword;
+    return results.verifyCurrentPassword;
+  },
   updateUser: async (...args) => {
     calls.updateUser.push(args);
     if (errors.updateUser) throw errors.updateUser;
@@ -214,6 +221,7 @@ test('getProfile returns 500 when the profile service throws', async () => {
 
 test('updateProfile updates the supplied profile fields', async () => {
   const body = {
+  currentPassword: 'CurrentPass123',
     name: 'Updated User',
     password: 'StrongPass123',
     organization: 'OpenTrace',
@@ -331,7 +339,7 @@ test('updateProfile rejects a password that fails password validation', async ()
 test('updateProfile accepts a valid password', async () => {
   const response = await invoke(
     userController.updateProfile,
-    makeRequest({ body: { password: 'StrongPass123' } })
+    makeRequest({ body: { password: 'StrongPass123', currentPassword: 'CurrentPass123' } })
   );
 
   assert.equal(response.statusCode, 200);
@@ -645,7 +653,7 @@ test('deleteAccount prefers idToken over credential when both are provided', asy
   assert.equal(calls.deleteUser[0][1].idToken, 'preferred-token');
 });
 
-test('deleteAccount returns 401 when the auth service rejects confirmation', async () => {
+test('deleteAccount returns 400 when the auth service rejects confirmation', async () => {
   results.deleteUser = {
     success: false,
     message: 'Invalid password'
@@ -656,7 +664,7 @@ test('deleteAccount returns 401 when the auth service rejects confirmation', asy
     makeRequest({ body: { password: 'WrongPass123' } })
   );
 
-  assert.equal(response.statusCode, 401);
+  assert.equal(response.statusCode, 400);
   assert.deepEqual(response.body, { error: 'Invalid password' });
 });
 

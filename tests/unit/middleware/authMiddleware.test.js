@@ -254,6 +254,7 @@ test('returns 401 when the token belongs to a user who no longer exists', async 
       name: true,
       country: true,
       termsAcceptedAt: true,
+      provider: true,
     },
   });
   assert.equal(nextCalls, 0);

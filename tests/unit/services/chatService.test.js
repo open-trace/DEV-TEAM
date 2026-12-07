@@ -25,14 +25,14 @@ const prismaMock = {
 const aiHandlers = {
   askAI: async () => ({}),
   deleteSession: async () => {},
-  isSessionLikelyExpired: () => false,
+  refreshArtifactUrl: async () => null,
   submitFeedback: async () => {}
 };
 
 const aiMock = {
   askAI: (...args) => aiHandlers.askAI(...args),
   deleteSession: (...args) => aiHandlers.deleteSession(...args),
-  isSessionLikelyExpired: (...args) => aiHandlers.isSessionLikelyExpired(...args),
+  refreshArtifactUrl: (...args) => aiHandlers.refreshArtifactUrl(...args),
   submitFeedback: (...args) => aiHandlers.submitFeedback(...args)
 };
 
@@ -72,7 +72,6 @@ function resetMocks() {
 
   aiHandlers.askAI = async () => ({});
   aiHandlers.deleteSession = async () => {};
-  aiHandlers.isSessionLikelyExpired = () => false;
   aiHandlers.submitFeedback = async () => {};
 
   subscriptionMock.isSubscriptionActive = async () => true;
@@ -641,19 +640,23 @@ test('getMessageArtifact returns null when the artifact does not exist', async (
   assert.equal(result, null);
 });
 
-test('getMessageArtifact returns an artifact that has not expired', async () => {
+test('getMessageArtifact returns a refreshed artifact URL', async () => {
   const artifact = {
     id: 'artifact-1',
-    name: 'report.pdf',
-    url: 'https://storage.example/report.pdf'
+    filename: 'report.pdf'
   };
+  let refreshArgs;
 
   prismaMock.message.findFirst = async () => ({
-    metadata: {
-      artifacts: [artifact],
-      artifactsFetchedAt: new Date().toISOString()
-    }
+    metadata: { artifacts: [artifact] }
   });
+  aiHandlers.refreshArtifactUrl = async (args) => {
+    refreshArgs = args;
+    return {
+      url: 'https://storage.example/report.pdf',
+      expiresInSeconds: 3600
+    };
+  };
 
   const result = await chatService.getMessageArtifact(
     'message-1',
@@ -661,18 +664,27 @@ test('getMessageArtifact returns an artifact that has not expired', async () => 
     'user-1'
   );
 
-  assert.deepEqual(result, { artifact, expired: false });
+  assert.deepEqual(refreshArgs, {
+    artifactId: 'artifact-1',
+    filename: 'report.pdf'
+  });
+  assert.deepEqual(result, {
+    url: 'https://storage.example/report.pdf',
+    filename: 'report.pdf',
+    expiresInSeconds: 3600
+  });
 });
 
-test('getMessageArtifact reports an artifact as expired when its fetch time is missing', async () => {
+test('getMessageArtifact reports an artifact as expired when its URL cannot be refreshed', async () => {
   const artifact = {
     id: 'artifact-1',
-    name: 'report.pdf'
+    filename: 'report.pdf'
   };
 
   prismaMock.message.findFirst = async () => ({
     metadata: { artifacts: [artifact] }
   });
+  aiHandlers.refreshArtifactUrl = async () => null;
 
   const result = await chatService.getMessageArtifact(
     'message-1',
@@ -680,7 +692,7 @@ test('getMessageArtifact reports an artifact as expired when its fetch time is m
     'user-1'
   );
 
-  assert.deepEqual(result, { artifact, expired: true });
+  assert.deepEqual(result, { expired: true });
 });
 
 test('archiveChat archives a chat owned by the user', async () => {
@@ -1019,22 +1031,16 @@ test('addMessageToExistingChat reuses an active session and saves both messages'
     category: 'Farmers'
   });
 
-  prismaMock.message.findFirst = async (query) => {
-    if (query.where.role === 'assistant') {
-      return {
-        createdAt: new Date('2026-12-04T10:00:00.000Z'),
-        metadata: { memoryMode: 'session' }
-      };
-    }
+  let categoryQuery;
 
+  prismaMock.message.findFirst = async (query) => {
+    categoryQuery = query;
     return { category: 'Farmers' };
   };
 
   prismaMock.user.findUnique = async () => ({
     country: 'Kenya'
   });
-
-  aiHandlers.isSessionLikelyExpired = () => false;
 
   aiHandlers.askAI = async (request) => {
     aiRequest = request;
@@ -1071,7 +1077,15 @@ test('addMessageToExistingChat reuses an active session and saves both messages'
   );
 
   assert.equal(aiRequest.sessionId, 'chat-1');
-  assert.equal(aiRequest.chatHistory, null);
+  assert.equal(Object.hasOwn(aiRequest, 'chatHistory'), false);
+  assert.deepEqual(categoryQuery, {
+    where: {
+      chatId: 'chat-1',
+      category: { not: null }
+    },
+    orderBy: { createdAt: 'desc' },
+    select: { category: true }
+  });
   assert.equal(aiRequest.planType, 'Free');
   assert.deepEqual(aiRequest.userProfile, {
     country: 'Kenya',
@@ -1084,16 +1098,22 @@ test('addMessageToExistingChat reuses an active session and saves both messages'
   assert.equal(createdMessages[1].role, 'assistant');
   assert.equal(createdMessages[0].category, 'Farmers');
   assert.equal(createdMessages[1].category, 'Farmers');
-  assert.equal(createdMessages[1].metadata.memoryMode, 'session');
+  assert.deepEqual(createdMessages[1].metadata, {
+    citations: [],
+    acf: null,
+    artifacts: [],
+    langfuseTraceId: 'trace-session'
+  });
 
   assert.equal(result.id, 'chat-1');
   assert.equal(result.messages.length, 2);
   assert.deepEqual(result.tokenUsage, { total_tokens: 25 });
 });
 
-test('addMessageToExistingChat replays history when the previous session is unavailable', async () => {
+test('addMessageToExistingChat keeps the chat ID when the RAG session is unavailable', async () => {
   let aiRequest;
   let historyQuery;
+  const createdMessages = [];
 
   subscriptionMock.getCurrentSubscription = async () => ({
     planType: 'Premium'
@@ -1105,28 +1125,14 @@ test('addMessageToExistingChat replays history when the previous session is unav
     category: 'Agribusinesses'
   });
 
-  prismaMock.message.findFirst = async (query) => {
-    if (query.where.role === 'assistant') {
-      return {
-        createdAt: new Date('2026-12-04T10:00:00.000Z'),
-        metadata: { memoryMode: 'history' }
-      };
-    }
-
-    return null;
+  prismaMock.message.findMany = async (query) => {
+    historyQuery = query;
+    return [];
   };
 
   prismaMock.user.findUnique = async () => ({
     country: 'Kenya'
   });
-
-  prismaMock.message.findMany = async (query) => {
-    historyQuery = query;
-    return [
-      { role: 'assistant', content: 'Previous answer' },
-      { role: 'user', content: 'Previous question' }
-    ];
-  };
 
   aiHandlers.askAI = async (request) => {
     aiRequest = request;
@@ -1135,45 +1141,53 @@ test('addMessageToExistingChat replays history when the previous session is unav
       citations: [],
       acf: null,
       artifacts: [],
-      langfuseTraceId: 'trace-history',
-      usage: { total_tokens: 30 }
+      langfuseTraceId: 'trace-session-missing',
+      usage: { total_tokens: 30 },
+      sessionFound: false
     };
   };
 
-  prismaMock.message.create = async ({ data }) => ({
-    id: `message-${data.role}`,
-    ...data
-  });
+  prismaMock.message.create = async ({ data }) => {
+    const created = { id: `message-${createdMessages.length + 1}`, ...data };
+    createdMessages.push(created);
+    return created;
+  };
 
   prismaMock.chat.findUnique = async () => ({
     id: 'chat-2',
-    messages: []
+    messages: createdMessages
   });
 
-  await chatService.addMessageToExistingChat(
-    'chat-2',
-    'user-1',
-    'Continue the discussion'
-  );
+  const originalInfo = console.info;
+  const infoCalls = [];
 
-  assert.equal(aiRequest.sessionId, null);
-  assert.deepEqual(aiRequest.chatHistory, [
-    { role: 'user', content: 'Previous question' },
-    { role: 'assistant', content: 'Previous answer' }
-  ]);
+  try {
+    console.info = (...args) => infoCalls.push(args);
 
-  assert.deepEqual(historyQuery, {
-    where: { chatId: 'chat-2' },
-    orderBy: { createdAt: 'desc' },
-    take: 20,
-    select: { role: true, content: true }
-  });
+    await chatService.addMessageToExistingChat(
+      'chat-2',
+      'user-1',
+      'Continue the discussion'
+    );
+  } finally {
+    console.info = originalInfo;
+  }
 
+  assert.equal(aiRequest.sessionId, 'chat-2');
+  assert.equal(Object.hasOwn(aiRequest, 'chatHistory'), false);
   assert.deepEqual(aiRequest.userProfile, {
     country: 'Kenya',
     plan_type: 'Premium',
     category: 'Agribusinesses'
   });
+
+  assert.equal(historyQuery, undefined);
+  assert.equal(createdMessages.length, 2);
+  assert.equal(infoCalls.length, 1);
+  assert.equal(
+    infoCalls[0][0],
+    'RAG had no session for chat chat-2; answered without earlier turns.'
+  );
 });
 
 test('addMessageToExistingChat uses a valid perspective selected by a Free user', async () => {
@@ -1291,14 +1305,14 @@ test('addMessageToExistingChat retains the latest message category when no persp
     'Continue with the previous topic'
   );
 
-  assert.equal(messageFindFirstCalls, 2);
+  assert.equal(messageFindFirstCalls, 1);
   assert.equal(aiRequest.userProfile.category, 'NGOs');
-  assert.equal(aiRequest.sessionId, null);
+  assert.equal(aiRequest.sessionId, 'chat-4');
 });
 
-test('addMessageToExistingChat falls back to history when the previous session has expired', async () => {
+test('addMessageToExistingChat keeps the chat ID when the previous session has expired', async () => {
   let aiRequest;
-  let savedAssistantMessage;
+  let historyQuery;
 
   subscriptionMock.getCurrentSubscription = async () => ({
     planType: 'Premium'
@@ -1310,45 +1324,32 @@ test('addMessageToExistingChat falls back to history when the previous session h
     category: 'Agribusinesses'
   });
 
-  prismaMock.message.findFirst = async () => ({
-    createdAt: new Date('2026-12-01T10:00:00.000Z'),
-    metadata: { memoryMode: 'session' }
-  });
-
-  aiHandlers.isSessionLikelyExpired = () => true;
+  prismaMock.message.findMany = async (query) => {
+    historyQuery = query;
+    return [];
+  };
 
   prismaMock.user.findUnique = async () => ({
     country: 'Kenya'
   });
 
-  prismaMock.message.findMany = async () => [
-    { role: 'assistant', content: 'Earlier answer' },
-    { role: 'user', content: 'Earlier question' }
-  ];
-
   aiHandlers.askAI = async (request) => {
     aiRequest = request;
-
     return {
       answer: 'A response after session expiry',
       citations: [],
       acf: null,
       artifacts: [],
       langfuseTraceId: 'trace-expired',
-      usage: { total_tokens: 25 }
+      usage: { total_tokens: 25 },
+      sessionFound: false
     };
   };
 
-  prismaMock.message.create = async ({ data }) => {
-    if (data.role === 'assistant') {
-      savedAssistantMessage = data;
-    }
-
-    return {
-      id: `message-${data.role}`,
-      ...data
-    };
-  };
+  prismaMock.message.create = async ({ data }) => ({
+    id: `message-${data.role}`,
+    ...data
+  });
 
   prismaMock.chat.findUnique = async () => ({
     id: 'chat-5',
@@ -1361,12 +1362,9 @@ test('addMessageToExistingChat falls back to history when the previous session h
     'Continue after the session expired'
   );
 
-  assert.equal(aiRequest.sessionId, null);
-  assert.deepEqual(aiRequest.chatHistory, [
-    { role: 'user', content: 'Earlier question' },
-    { role: 'assistant', content: 'Earlier answer' }
-  ]);
-  assert.equal(savedAssistantMessage.metadata.memoryMode, 'history');
+  assert.equal(aiRequest.sessionId, 'chat-5');
+  assert.equal(Object.hasOwn(aiRequest, 'chatHistory'), false);
+  assert.equal(historyQuery, undefined);
 });
 
 test('sendMessage deletes the newly created chat when the AI request fails', async () => {
@@ -1510,8 +1508,6 @@ test('addMessageToExistingChat does not save messages when the AI request fails'
     metadata: { memoryMode: 'session' }
   });
 
-  aiHandlers.isSessionLikelyExpired = () => false;
-
   aiHandlers.askAI = async () => {
     throw new Error('AI service unavailable');
   };
@@ -1553,8 +1549,6 @@ test('addMessageToExistingChat uses a null country when the user has no country'
     metadata: { memoryMode: 'session' }
   });
 
-  aiHandlers.isSessionLikelyExpired = () => false;
-
   prismaMock.user.findUnique = async () => null;
 
   aiHandlers.askAI = async (request) => {
@@ -1593,9 +1587,9 @@ test('addMessageToExistingChat uses a null country when the user has no country'
   });
 });
 
-test('addMessageToExistingChat uses history mode when no previous assistant message exists', async () => {
+test('addMessageToExistingChat uses the chat ID when no previous assistant message exists', async () => {
   let aiRequest;
-  let savedAssistantMessage;
+  let historyQuery;
 
   subscriptionMock.getCurrentSubscription = async () => ({
     planType: 'Premium'
@@ -1607,17 +1601,17 @@ test('addMessageToExistingChat uses history mode when no previous assistant mess
     category: 'Premium'
   });
 
-  prismaMock.message.findFirst = async () => null;
+  prismaMock.message.findMany = async (query) => {
+    historyQuery = query;
+    return [];
+  };
 
   prismaMock.user.findUnique = async () => ({
     country: 'Kenya'
   });
 
-  prismaMock.message.findMany = async () => [];
-
   aiHandlers.askAI = async (request) => {
     aiRequest = request;
-
     return {
       answer: 'The first assistant response',
       citations: [],
@@ -1628,16 +1622,10 @@ test('addMessageToExistingChat uses history mode when no previous assistant mess
     };
   };
 
-  prismaMock.message.create = async ({ data }) => {
-    if (data.role === 'assistant') {
-      savedAssistantMessage = data;
-    }
-
-    return {
-      id: `message-${data.role}`,
-      ...data
-    };
-  };
+  prismaMock.message.create = async ({ data }) => ({
+    id: `message-${data.role}`,
+    ...data
+  });
 
   prismaMock.chat.findUnique = async () => ({
     id: 'chat-no-assistant',
@@ -1650,9 +1638,9 @@ test('addMessageToExistingChat uses history mode when no previous assistant mess
     'Start the discussion'
   );
 
-  assert.equal(aiRequest.sessionId, null);
-  assert.deepEqual(aiRequest.chatHistory, []);
-  assert.equal(savedAssistantMessage.metadata.memoryMode, 'history');
+  assert.equal(aiRequest.sessionId, 'chat-no-assistant');
+  assert.equal(Object.hasOwn(aiRequest, 'chatHistory'), false);
+  assert.equal(historyQuery, undefined);
 });
 
 test('sendMessage logs RAG traces and warns when the returned session ID differs', async () => {

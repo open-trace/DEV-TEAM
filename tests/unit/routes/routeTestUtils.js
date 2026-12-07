@@ -8,6 +8,7 @@ function testRouteModule({
   controllerRequest,
   controllerNames,
   routes,
+  additionalMocks = {},
 }) {
   test(title, () => {
     const resolvedRoutePath = require.resolve(routePath);
@@ -54,6 +55,10 @@ function testRouteModule({
           return controllers;
         }
 
+        if (Object.prototype.hasOwnProperty.call(additionalMocks, request)) {
+          return additionalMocks[request];
+        }
+
         if (request === '../middleware/authMiddleware') {
           return auth;
         }
@@ -95,9 +100,11 @@ function testRouteModule({
         `Incorrect path for route ${index + 1}`,
       );
 
-      const expectedHandlers = expected.protected
-        ? [auth, controllers[expected.controller]]
-        : [controllers[expected.controller]];
+      const expectedHandlers = expected.handlers || (
+        expected.protected
+          ? [auth, controllers[expected.controller]]
+          : [controllers[expected.controller]]
+      );
 
       assert.deepEqual(
         actual.handlers,

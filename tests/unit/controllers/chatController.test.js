@@ -35,7 +35,7 @@ const subscriptionResults = {};
 const subscriptionErrors = {};
 
 const chatServiceMock = {
-  VALID_PERSPECTIVES: ['Government', 'NGOs', 'Agribusinesses', 'Farmers'],
+  VALID_PERSPECTIVES: ['Government', 'NGOs', 'Agribusinesses', 'Farmers', 'Research'],
 };
 
 for (const name of chatMethods) {
@@ -121,8 +121,9 @@ function resetMocks() {
   chatResults.addMessageToExistingChat = { ...defaultChat };
   chatResults.submitMessageFeedback = { id: 'feedback-1', score: 1 };
   chatResults.getMessageArtifact = {
-    expired: false,
-    artifact: { url: 'https://storage.example.com/report.pdf' },
+    url: 'https://storage.example.com/report.pdf',
+    filename: 'report.pdf',
+    expiresInSeconds: 3600,
   };
   chatResults.updateChatTitle = { id: 'chat-1', title: 'Updated title' };
   chatResults.archiveChat = { id: 'chat-1', archived: true };
@@ -793,9 +794,10 @@ test('submitMessageFeedback returns 400 when an answer cannot be rated', async (
 });
 
 test('submitMessageFeedback returns 503 for a temporarily unavailable feedback service', async () => {
-  chatErrors.submitMessageFeedback = new Error(
-    'Feedback service temporarily unavailable',
-  );
+  const error = new Error('Feedback service temporarily unavailable');
+  error.statusCode = 503;
+  error.code = 'FEEDBACK_UNAVAILABLE';
+  chatErrors.submitMessageFeedback = error;
 
   const { res } = await invoke(chatController.submitMessageFeedback, {
     params: { messageId: 'message-1' },
@@ -805,6 +807,7 @@ test('submitMessageFeedback returns 503 for a temporarily unavailable feedback s
   assert.equal(res.statusCode, 503);
   assert.deepEqual(res.body, {
     error: 'Feedback service temporarily unavailable',
+    code: 'FEEDBACK_UNAVAILABLE',
   });
 });
 
@@ -826,16 +829,18 @@ test('submitMessageFeedback returns 500 for an unexpected error', async () => {
 // downloadMessageArtifact
 // -----------------------------------------------------------------------------
 
-test('downloadMessageArtifact redirects to the artifact URL', async () => {
+test('downloadMessageArtifact returns the fresh artifact URL as JSON', async () => {
   const { res } = await invoke(chatController.downloadMessageArtifact, {
     params: { messageId: 'message-1', artifactId: 'artifact-1' },
   });
 
-  assert.equal(res.redirectStatus, 302);
-  assert.equal(
-    res.redirectUrl,
-    'https://storage.example.com/report.pdf',
-  );
+  assert.equal(res.statusCode, 200);
+  assert.deepEqual(res.body, {
+    url: 'https://storage.example.com/report.pdf',
+    filename: 'report.pdf',
+    expiresInSeconds: 3600,
+  });
+  assert.equal(res.redirectStatus, null);
   assert.deepEqual(chatCalls.getMessageArtifact, [
     ['message-1', 'artifact-1', 'user-1'],
   ]);

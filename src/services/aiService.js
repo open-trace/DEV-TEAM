@@ -3,6 +3,10 @@ const axios = require("axios");
 // Base URL of the data team's RAG service, without any path
 const AI_API_BASE_URL = process.env.AI_API_BASE_URL;
 
+// Key the data team issued for this app. Every route except the public ones
+// (/, /health, /ready, /docs) answers 401 without it.
+const AI_API_KEY = process.env.AI_API_KEY;
+
 // RAG retrieval + generation can be slow, so allow plenty of time.
 const AI_TIMEOUT_MS = Number(process.env.AI_TIMEOUT_MS) || 120000;
 
@@ -16,41 +20,10 @@ const PLAN_QUERY_PATHS = {
   Free: "/query/free",
   Farmers: "/query/farmers",
   Government: "/query/government",
+  Research: "/query/research",
   NGOs: "/query/ngos",
   Agribusinesses: "/query/agribusinesses",
   Integrated: "/query/integrated",
-};
-
-// How long the RAG keeps a conversation session before dropping it.
-const AI_SESSION_TTL_MS =
-  Number(process.env.AI_SESSION_TTL_SECONDS ?? 86400) * 1000;
-
-// Treat a session as gone slightly before it actually expires, so a request
-// sent right on the boundary does not land on a session that just vanished.
-const SESSION_EXPIRY_SAFETY_MS = 5 * 60 * 1000;
-
-/**
- * Whether the RAG has likely dropped the session for a conversation whose last
- * activity was at `lastActivityAt`.
- *
- * The RAG gives no signal for an unknown session id - it just answers with no
- * memory of the conversation - so this is a time-based guess rather than a
- * check. When it returns true, send chat_history instead of the session id.
- *
- * @param {Date|string|null} lastActivityAt - Timestamp of the last turn
- * @returns {boolean} True when the session should be considered gone
- */
-exports.isSessionLikelyExpired = (lastActivityAt) => {
-  if (!lastActivityAt) {
-    return true;
-  }
-
-  const lastActivityMs = new Date(lastActivityAt).getTime();
-  if (Number.isNaN(lastActivityMs)) {
-    return true;
-  }
-
-  return Date.now() - lastActivityMs > AI_SESSION_TTL_MS - SESSION_EXPIRY_SAFETY_MS;
 };
 
 const buildUrl = (path) => {
@@ -59,6 +32,14 @@ const buildUrl = (path) => {
   }
 
   return `${AI_API_BASE_URL.replace(/\/+$/, "")}${path}`;
+};
+
+const buildHeaders = (extra = {}) => {
+  if (!AI_API_KEY) {
+    throw new Error("AI_API_KEY is not configured");
+  }
+
+  return { "X-API-Key": AI_API_KEY, ...extra };
 };
 
 /**
@@ -87,9 +68,20 @@ const normalizeTokenUsage = (usage = {}) => {
   };
 };
 
+// How long to tell the user to wait after a 429 when the RAG sends no
+// Retry-After header. Its limit is per minute, so a minute is always enough.
+const DEFAULT_RETRY_AFTER_SECONDS = 60;
+
+/**
+ * An error carrying what the controller should send the app: the HTTP status,
+ * a message safe to show the user, and a code the app can branch on.
+ */
+const appError = (statusCode, code, message, extra = {}) =>
+  Object.assign(new Error(message), { statusCode, code, ...extra });
+
 /**
  * Log an upstream failure with enough detail to debug it, then map it to the
- * message we are willing to show a user.
+ * error we are willing to show a user.
  */
 const handleRagError = (error, context) => {
   console.error(`AI API Error (${context}):`, error.response?.data || error.message);
@@ -102,18 +94,50 @@ const handleRagError = (error, context) => {
 
   const status = error.response?.status;
 
+  // 401: our API key is missing or wrong. 403: the key is not allowed on that
+  // plan route. Both are our setup, not the user's, so they see a plain outage.
+  if (status === 401 || status === 403) {
+    console.error("AI API rejected our API key. Check AI_API_KEY on the server.");
+    return appError(
+      503,
+      "AI_UNAVAILABLE",
+      "Ask ADZA is temporarily unavailable. Please try again later."
+    );
+  }
+
   // 422 means we sent a payload the RAG rejected (bad plan_type/category, or an
   // unexpected field). That is our bug, not the user's.
   if (status === 422) {
-    return new Error("AI request was rejected as invalid. Please contact support.");
+    return appError(
+      502,
+      "AI_REQUEST_INVALID",
+      "AI request was rejected as invalid. Please contact support."
+    );
+  }
+
+  // 429: this user sent more than 120 requests in the current minute. The RAG
+  // says how long to wait in the Retry-After header.
+  if (status === 429) {
+    const retryAfter =
+      Number(error.response.headers?.["retry-after"]) || DEFAULT_RETRY_AFTER_SECONDS;
+    return appError(
+      429,
+      "AI_RATE_LIMITED",
+      `You're sending messages too quickly. Please wait ${retryAfter} seconds and try again.`,
+      { retryAfter }
+    );
   }
 
   // Service unavailable (e.g. cold start / restarting)
   if (status === 503) {
-    return new Error("AI service is temporarily unavailable. Please try again in a moment.");
+    return appError(
+      503,
+      "AI_UNAVAILABLE",
+      "AI service is temporarily unavailable. Please try again in a moment."
+    );
   }
 
-  return new Error("Failed to get AI response");
+  return appError(502, "AI_ERROR", "Failed to get AI response");
 };
 
 /**
@@ -121,73 +145,71 @@ const handleRagError = (error, context) => {
  *
  * Routes to the plan-scoped endpoint for the user's subscription.
  *
- * Conversation memory is either/or, never both: the RAG stops updating its
- * server-side session as soon as `chat_history` is present. So pass exactly one
- * of `sessionId` (preferred - the RAG summarises the whole conversation itself)
- * or `chatHistory` (fallback for chats older than the session TTL, where the
- * server-side memory is gone). Passing both is a caller bug; `chatHistory`
- * would win and the session would silently stop accumulating turns.
+ * Conversation memory lives on the RAG side, in Redis, keyed by `sessionId`
+ * (we use the chat id). Send the same id on every turn of a chat, including the
+ * first, and the RAG loads the earlier turns itself. We never send prior turns:
+ * the RAG rejects `chat_history` from this app with a 422. A chat idle for
+ * longer than the RAG's session lifetime (7 days) carries on with the same id
+ * but without memory of the earlier turns; `sessionFound` is false then.
  *
  * @param {object} params
  * @param {string} params.query - The user's question
  * @param {string} params.planType - Subscription plan, selects the RAG route
  * @param {object} params.userProfile - { country, plan_type, category }
- * @param {string|null} [params.sessionId] - Session id (we use the chat id)
- * @param {Array<{role: string, content: string}>|null} [params.chatHistory] - Prior turns
- * @param {string|null} [params.userId] - Our user id, for the RAG's analytics
+ * @param {string} params.sessionId - Session id (we use the chat id). Required.
+ * @param {string} params.userId - Our user id. Required: the RAG rejects the
+ *   request without it, and its 120 requests/minute limit counts per user id.
  * @param {boolean} [params.includeTrace] - Ask the service for debug trace info
  * @returns {object} { answer, citations, acf, artifacts, usage, sessionId,
- *   langfuseTraceId, trace }
+ *   sessionFound, langfuseTraceId, trace }
  */
 exports.askAI = async ({
   query,
   planType,
   userProfile,
-  sessionId = null,
-  chatHistory = null,
-  userId = null,
+  sessionId,
+  userId,
   includeTrace = false,
 } = {}) => {
   const url = resolveQueryUrl(planType);
 
-  if (sessionId && chatHistory) {
-    throw new Error("askAI accepts either sessionId or chatHistory, not both");
+  // Catch these here with a clear message, instead of sending a request the
+  // RAG will reject with a 422.
+  if (!userId) {
+    throw new Error("askAI requires a userId");
+  }
+
+  if (!sessionId) {
+    throw new Error("askAI requires a sessionId");
   }
 
   try {
     // The RAG rejects unknown fields, so only send what its schema defines.
     const payload = {
       query,
+      user_id: userId,
+      session_id: sessionId,
       user_profile: userProfile,
       include_trace: includeTrace,
     };
 
-    // Omitting session_id starts a fresh server-side session; sending
-    // chat_history takes over context for this request instead.
-    if (chatHistory) {
-      payload.chat_history = chatHistory;
-    } else if (sessionId) {
-      payload.session_id = sessionId;
-    }
-
-    if (userId) {
-      payload.user_id = userId;
-    }
-
     const response = await axios.post(url, payload, {
-      headers: {
-        "Content-Type": "application/json",
-      },
+      headers: buildHeaders({ "Content-Type": "application/json" }),
       timeout: AI_TIMEOUT_MS,
     });
 
     const data = response.data || {};
 
-    // The service can return HTTP 200 with an error in the body. Treat that as a failure.
+    // A failed run comes back as HTTP 200 with `error` set. Treat it as a
+    // failure: nothing is saved or charged, and the user gets a plain retry
+    // message. The RAG's own error text is internal, so it goes to the log only.
     if (data.error) {
-      const message =
-        typeof data.error === "string" ? data.error : "AI service returned an error";
-      throw new Error(message);
+      console.error("AI API Error (query): run failed:", data.error);
+      throw appError(
+        502,
+        "AI_ERROR",
+        "Ask ADZA couldn't answer this question. Please try again."
+      );
     }
 
     return {
@@ -195,20 +217,23 @@ exports.askAI = async ({
       citations: Array.isArray(data.citations) ? data.citations : [],
       // Confidence signal (band, score, explanation) returned on every answer.
       acf: data.acf ?? null,
-      // Downloadable exports, populated on Agribusinesses/Integrated when the
+      // Downloadable exports, populated on Research/Agribusinesses/Integrated when the
       // user asked for one. Empty for every other plan.
       artifacts: Array.isArray(data.artifacts) ? data.artifacts : [],
       usage: normalizeTokenUsage(data.usage),
       sessionId: data.session_id ?? null,
+      // False on a chat's first turn, and on a chat idle past the RAG's session
+      // lifetime (its earlier turns are gone, so the answer has no memory of them).
+      sessionFound: data.session_found === true,
       langfuseTraceId: data.langfuse_trace_id ?? null,
       // Only populated when includeTrace was requested; for debugging why an
       // answer came out the way it did, never for storing or returning to users.
       trace: data.trace ?? null,
     };
   } catch (error) {
-    // An error we raised ourselves (the RAG reporting a failure in a 200 body)
-    // already carries a useful message, as does a request that never got a
-    // reply at all. Only remap real HTTP error responses from the RAG.
+    // An error we raised ourselves (a failed run in a 200 body) is already
+    // labelled, and a request that never got a reply keeps its own message.
+    // Only remap real HTTP error responses from the RAG.
     if (!error.response) {
       throw error;
     }
@@ -233,9 +258,7 @@ exports.submitFeedback = async ({ traceId, score, comment = null }) => {
     }
 
     await axios.post(buildUrl("/feedback"), payload, {
-      headers: {
-        "Content-Type": "application/json",
-      },
+      headers: buildHeaders({ "Content-Type": "application/json" }),
       timeout: AI_CONTROL_TIMEOUT_MS,
     });
   } catch (error) {
@@ -246,10 +269,59 @@ exports.submitFeedback = async ({ traceId, score, comment = null }) => {
     // Langfuse not configured, or the trace id is unknown/expired upstream.
     if (error.response.status === 503) {
       console.error("AI API Error (feedback):", error.response?.data || error.message);
-      throw new Error("Feedback is temporarily unavailable. Please try again later.");
+      throw appError(
+        503,
+        "FEEDBACK_UNAVAILABLE",
+        "Feedback is temporarily unavailable. Please try again later."
+      );
     }
 
     throw handleRagError(error, "feedback");
+  }
+};
+
+/**
+ * Get a fresh download link for an export the RAG produced earlier.
+ *
+ * Signed links last 24 hours, so we ask for a new one every time a user
+ * downloads instead of trusting the link stored with the answer. This renews
+ * the link only: once the file itself is removed from storage, there is
+ * nothing left to sign.
+ *
+ * @param {object} params
+ * @param {string} params.artifactId - `id` from the answer's artifacts
+ * @param {string} params.filename - `filename` from the same artifact
+ * @returns {{url: string, expiresInSeconds: number|null}|null} Fresh signed
+ *   URL and how long it lasts, or null if the file no longer exists
+ */
+exports.refreshArtifactUrl = async ({ artifactId, filename }) => {
+  try {
+    const response = await axios.get(
+      buildUrl(`/artifacts/${encodeURIComponent(artifactId)}/url`),
+      {
+        headers: buildHeaders(),
+        params: { filename },
+        timeout: AI_CONTROL_TIMEOUT_MS,
+      }
+    );
+
+    const url = response.data?.url;
+    if (!url) {
+      return null;
+    }
+
+    return { url, expiresInSeconds: response.data.expires_in_seconds ?? null };
+  } catch (error) {
+    if (!error.response) {
+      throw error;
+    }
+
+    // The file has been removed from storage, so there is nothing to re-sign.
+    if (error.response.status === 404 || error.response.status === 410) {
+      return null;
+    }
+
+    throw handleRagError(error, "artifact url");
   }
 };
 
@@ -269,6 +341,7 @@ exports.deleteSession = async (sessionId) => {
 
   try {
     await axios.delete(buildUrl(`/session/${encodeURIComponent(sessionId)}`), {
+      headers: buildHeaders(),
       timeout: AI_CONTROL_TIMEOUT_MS,
     });
   } catch (error) {

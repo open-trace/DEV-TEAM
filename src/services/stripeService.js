@@ -7,6 +7,7 @@ const {
   sendSubscriptionEndedEmail,
   sendPaymentMethodAddedEmail
 } = require('./emailService');
+const { isGuestUser } = require('./guestService');
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -237,6 +238,23 @@ const getUserContact = async (userId) =>
     where: { id: userId },
     select: { email: true, name: true }
   });
+
+/**
+ * TEMPORARY: guest testing. Remove with the rest of the guest code before launch.
+ *
+ * Whether the account belongs to a guest from the shared test link. Guests change
+ * plans without Stripe, so the upgrade and cancel flows check this first.
+ * @param {string} userId - User ID
+ * @returns {boolean}
+ */
+const isGuestAccount = async (userId) => {
+  const user = await prisma.user.findUnique({
+    where: { id: userId },
+    select: { provider: true }
+  });
+
+  return isGuestUser(user);
+};
 
 /**
  * Tell the account owner their plan changed. Billing changes are security-relevant,
@@ -628,6 +646,13 @@ exports.cancelStripeSubscription = async (userId) => {
       throw new Error('No subscription found');
     }
 
+    // TEMPORARY: guest testing. Remove with the rest of the guest code before launch.
+    // A guest's plan has no Stripe subscription behind it, so there is nothing to
+    // cancel. They choose their next plan themselves, Free included.
+    if (await isGuestAccount(userId)) {
+      throw new Error("Guest accounts can't cancel. Switch plans instead.");
+    }
+
     // Free plan users cannot cancel - they can only upgrade
     if (subscription.planType === 'Free') {
       throw new Error('Free plan cannot be cancelled. Upgrade to a paid plan if you want to change your subscription.');
@@ -912,9 +937,13 @@ exports.upgradeSubscription = async (userId, newPlanType, billingFrequency = nul
       throw new Error('Subscription must be active to upgrade');
     }
 
+    // Free only comes monthly, so ignore whatever frequency the form still has
+    // selected from a paid plan rather than failing with "Invalid billing frequency".
     const billingOption = getBillingOptionForStripe(
       newPlanType,
-      billingFrequency || subscription.billingFrequency || DEFAULT_BILLING_FREQUENCY
+      newPlanType === 'Free'
+        ? 'monthly'
+        : billingFrequency || subscription.billingFrequency || DEFAULT_BILLING_FREQUENCY
     );
     const newPrice = billingOption.price;
     const currentBillingFrequency = subscription.billingFrequency || DEFAULT_BILLING_FREQUENCY;
@@ -924,6 +953,30 @@ exports.upgradeSubscription = async (userId, newPlanType, billingFrequency = nul
       currentBillingFrequency === billingOption.billingFrequency
     ) {
       throw new Error(`You are already on the ${newPlanType} ${billingOption.label} plan`);
+    }
+
+    // TEMPORARY: guest testing. Remove with the rest of the guest code before launch.
+    // Guests switch to any plan, Free included, straight away and without Stripe, so
+    // testers never see a payment form. They have no billing period to protect, which
+    // is why the Free rule below does not apply to them.
+    if (await isGuestAccount(userId)) {
+      const guestSubscription = await prisma.subscription.update({
+        where: { userId },
+        data: {
+          planType: newPlanType,
+          billingFrequency: billingOption.billingFrequency,
+          price: newPrice,
+          queriesPerMonth: planConfig.queriesPerMonth,
+          usageCreditsPerMonth: planConfig.usageCreditsPerMonth,
+          // Usage carries over, same as a normal plan change.
+          updatedAt: new Date()
+        }
+      });
+
+      return {
+        status: 'updated',
+        subscription: guestSubscription
+      };
     }
 
     // Free is not purchasable. Leaving a paid plan happens through cancellation, which

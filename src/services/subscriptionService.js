@@ -208,6 +208,22 @@ const SUBSCRIPTION_PLANS = {
       "200 queries/mo"
     ]
   },
+  Research: {
+    name: "Research & Academia",
+    price: 12.99,
+    queriesPerMonth: 300,
+    usageCreditsPerMonth: 300,
+    description: "Dig into Africa’s agricultural data with full methodological transparency — for papers, theses, teaching and policy research you can stand behind.",
+    features: [
+      "Full historical depth across all indicators",
+      "Citation-ready source attribution with dataset identifiers",
+      "Raw data exports (CSV, GeoJSON)",
+      "Cross-country comparison",
+      "ADZA Confidence Framework at full depth",
+      "Methodology trail for reproducibility",
+      "300 queries/mo"
+    ]
+  },
   NGOs: {
     name: "Foundations, NGOs & Development Partners",
     price: 14.99,
@@ -364,7 +380,7 @@ exports.getNextMonthResetDate = getNextMonthResetDate;
 /**
  * Select a subscription plan for a user
  * @param {string} userId - User's ID
- * @param {string} planType - Plan type (Free, Farmers, Government, NGOs, Agribusinesses, Integrated)
+ * @param {string} planType - Plan type (Free, Farmers, Government, Research, NGOs, Agribusinesses, Integrated)
  * @param {string} billingFrequency - Billing frequency (monthly, quarterly, yearly)
  * @returns {object} Created or updated subscription
  */

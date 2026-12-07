@@ -287,6 +287,56 @@ const updateUser = async (userId, updates) => {
 };
 
 /**
+ * Confirm the current password before it is replaced. Without this, anyone holding a
+ * signed-in session (a shared computer, a stolen token) could set a new password and
+ * lock the owner out of their own account.
+ *
+ * Google-only accounts have no password to confirm. They are sent to Forgot password
+ * instead, which proves they own the email address before a password is set.
+ *
+ * @param {string} userId - User's ID
+ * @param {string} currentPassword - Password the user typed as their current one
+ * @returns {object} { success, message, code }
+ */
+const verifyCurrentPassword = async (userId, currentPassword) => {
+  const user = await prisma.user.findUnique({
+    where: { id: userId },
+    select: { password: true }
+  });
+
+  if (!user) {
+    return { success: false, message: 'User not found', code: 'USER_NOT_FOUND' };
+  }
+
+  if (!user.password) {
+    return {
+      success: false,
+      message: 'Your account signs in with Google and has no password yet. Use Forgot password to set one.',
+      code: 'PASSWORD_NOT_SET'
+    };
+  }
+
+  if (typeof currentPassword !== 'string' || !currentPassword) {
+    return {
+      success: false,
+      message: 'Current password is required to set a new password',
+      code: 'CURRENT_PASSWORD_REQUIRED'
+    };
+  }
+
+  const isPasswordValid = await bcrypt.compare(currentPassword, user.password);
+  if (!isPasswordValid) {
+    return {
+      success: false,
+      message: 'Current password is incorrect',
+      code: 'INCORRECT_CURRENT_PASSWORD'
+    };
+  }
+
+  return { success: true };
+};
+
+/**
  * Start a change of sign-in address.
  *
  * Nothing moves yet: the new address is held aside and sent a confirmation link, so an
@@ -850,6 +900,7 @@ module.exports = {
   registerUser,
   loginUser,
   updateUser,
+  verifyCurrentPassword,
   requestEmailChange,
   confirmEmailChange,
   deleteUser,

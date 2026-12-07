@@ -1,22 +1,13 @@
 const crypto = require('node:crypto');
 const prisma = require('../utils/prismaClient');
-const { askAI, deleteSession, isSessionLikelyExpired, submitFeedback } = require('./aiService');
+const { askAI, deleteSession, refreshArtifactUrl, submitFeedback } = require('./aiService');
 const subscriptionService = require('./subscriptionService');
 
 // Perspectives an answer can be written from. Mirrors the RAG's category enum.
-const VALID_PERSPECTIVES = ['Government', 'NGOs', 'Agribusinesses', 'Farmers'];
-
-// How many prior turns to replay when the RAG's session memory has expired.
-const HISTORY_LIMIT = 20;
+const VALID_PERSPECTIVES = ['Government', 'NGOs', 'Agribusinesses', 'Farmers', 'Research'];
 
 // Debug switch: ask the RAG for retrieval/decomposition counts and log them.
 const INCLUDE_TRACE = process.env.AI_INCLUDE_TRACE === '1';
-
-// How long an artifact's signed download URL stays valid. Signed GCS/S3 URLs
-// cannot be issued for longer than 7 days, and we cannot refresh them, so this
-// is the ceiling. Lower it to match if the data team signs for less.
-const ARTIFACT_URL_TTL_MS =
-  Number(process.env.AI_ARTIFACT_URL_TTL_SECONDS ?? 604800) * 1000;
 
 exports.VALID_PERSPECTIVES = VALID_PERSPECTIVES;
 
@@ -27,54 +18,27 @@ const logTrace = (chatId, trace) => {
 };
 
 /**
- * Decide how to carry conversation context into the next RAG call.
- *
- * The RAG's own session memory is preferred: it summarises the whole
- * conversation server-side, so we send less and it remembers more. But once a
- * chat has been quiet longer than the session TTL that memory is gone, and
- * because the RAG stops updating a session the moment chat_history is sent, it
- * can never be refilled. So a chat that goes cold once stays on replayed
- * history from then on.
- *
- * @param {object|null} lastAssistantMessage - Latest assistant reply, or null
- * @returns {'session'|'history'} Which mode the next call should use
- */
-const resolveMemoryMode = (lastAssistantMessage) => {
-  // Chats that predate this field never had a live server session.
-  if (lastAssistantMessage?.metadata?.memoryMode !== 'session') {
-    return 'history';
-  }
-
-  return isSessionLikelyExpired(lastAssistantMessage.createdAt) ? 'history' : 'session';
-};
-
-/**
  * Everything worth keeping from a RAG answer, stored on the assistant message.
  *
  * @param {object} aiResponse - Result of askAI
- * @param {'session'|'history'} memoryMode - Mode that produced this turn
  */
-const buildAssistantMetadata = (aiResponse, memoryMode) => ({
+const buildAssistantMetadata = (aiResponse) => ({
   citations: aiResponse.citations,
   // Confidence band/score/explanation for this answer.
   acf: aiResponse.acf,
   artifacts: aiResponse.artifacts,
-  // Artifact download URLs are signed and expire, so record when we got them.
-  artifactsFetchedAt: aiResponse.artifacts.length > 0 ? new Date().toISOString() : null,
   // Needed to attach thumbs up/down feedback to this answer later.
-  langfuseTraceId: aiResponse.langfuseTraceId,
-  // Drives the next turn's memory decision - see resolveMemoryMode.
-  memoryMode
+  langfuseTraceId: aiResponse.langfuseTraceId
 });
 
 /**
  * Strip the signed storage URL from a message's artifacts before it leaves.
  *
  * That URL is effectively a bearer token: anyone holding it can download the
- * file with no login, and it expires within days. Clients download through
- * /messages/:id/artifacts/:artifactId/download instead, which checks ownership
- * and reports expiry properly. The database keeps the URL for that route to
- * redirect to; only the API response drops it.
+ * file with no login until it expires (24 hours after the answer). Clients
+ * download through /messages/:id/artifacts/:artifactId/download instead, which
+ * checks ownership and fetches a fresh link each time. The stored URL is no
+ * longer used by that route; it is only kept because the RAG includes it.
  *
  * @param {object} message - Message record
  * @returns {object} Message with artifact URLs removed
@@ -125,8 +89,8 @@ const toPublicMessage = (message) => ({
  * one, our chat id is no longer the session key and continuity is silently
  * broken, so make that visible rather than letting answers lose context.
  */
-const warnOnSessionMismatch = (chatId, aiResponse, memoryMode) => {
-  if (memoryMode === 'session' && aiResponse.sessionId && aiResponse.sessionId !== chatId) {
+const warnOnSessionMismatch = (chatId, aiResponse) => {
+  if (aiResponse.sessionId && aiResponse.sessionId !== chatId) {
     console.warn(
       `RAG returned session ${aiResponse.sessionId} for chat ${chatId}; conversation memory may not persist.`
     );
@@ -193,7 +157,7 @@ exports.getChatWithMessages = async (chatId, userId) => {
  * Send a message in a chat and get AI response
  * @param {string} userId - User's ID
  * @param {string} message - User's message
- * @param {string|undefined} perspective - Optional perspective for Free and Integrated users (Government, NGOs, Agribusinesses, Farmers)
+ * @param {string|undefined} perspective - Optional perspective for Free and Integrated users (Government, NGOs, Agribusinesses, Farmers, Research)
  * @returns {object} Chat with messages
  */
 exports.sendMessage = async (userId, message, perspective = null) => {
@@ -263,7 +227,7 @@ exports.sendMessage = async (userId, message, perspective = null) => {
   }
 
   logTrace(chat.id, aiResponse.trace);
-  warnOnSessionMismatch(chat.id, aiResponse, 'session');
+  warnOnSessionMismatch(chat.id, aiResponse);
 
   // Create user's message
   const userMessage = await prisma.message.create({
@@ -282,7 +246,7 @@ exports.sendMessage = async (userId, message, perspective = null) => {
       role: 'assistant',
       content: aiResponse.answer,
       category: category,  // Track which perspective/category this response used
-      metadata: buildAssistantMetadata(aiResponse, 'session')
+      metadata: buildAssistantMetadata(aiResponse)
     }
   });
 
@@ -364,32 +328,6 @@ exports.addMessageToExistingChat = async (chatId, userId, message, perspective =
     select: { country: true }
   });
 
-  // Work out whether the RAG still holds this conversation, or whether we have
-  // to replay it ourselves. Based on the last answer, since that is when the
-  // server-side session was last touched.
-  const lastAssistantMessage = await prisma.message.findFirst({
-    where: { chatId, role: 'assistant' },
-    orderBy: { createdAt: 'desc' },
-    select: { createdAt: true, metadata: true }
-  });
-  const memoryMode = resolveMemoryMode(lastAssistantMessage);
-
-  // Only build history when the session is gone; otherwise the RAG has better
-  // context than we could send, and sending history would stop it updating.
-  // Fetched before the new message is saved, so it holds only earlier turns,
-  // and capped so the payload cannot grow past the model's context window.
-  let chatHistory = null;
-  if (memoryMode === 'history') {
-    const priorMessages = await prisma.message.findMany({
-      where: { chatId },
-      orderBy: { createdAt: 'desc' }, // newest first, so `take` keeps the most recent
-      take: HISTORY_LIMIT,
-      select: { role: true, content: true }
-    });
-    priorMessages.reverse(); // back to chronological order (oldest -> newest) for the RAG
-    chatHistory = priorMessages.map((m) => ({ role: m.role, content: m.content }));
-  }
-
   // Profile the RAG service uses for plan/country-based access control
   const userProfile = {
     country: user?.country ?? null,
@@ -397,19 +335,26 @@ exports.addMessageToExistingChat = async (chatId, userId, message, perspective =
     category: responseCategory
   };
 
-  // Get AI response, carrying context whichever way is still available.
+  // Get AI response. The RAG loads this chat's earlier turns itself from the
+  // session keyed on the chat id.
   const aiResponse = await askAI({
     query: message,
     planType: subscription.planType,
     userProfile,
-    sessionId: memoryMode === 'session' ? chatId : null,
-    chatHistory,
+    sessionId: chatId,
     userId,
     includeTrace: INCLUDE_TRACE
   });
 
   logTrace(chatId, aiResponse.trace);
-  warnOnSessionMismatch(chatId, aiResponse, memoryMode);
+  warnOnSessionMismatch(chatId, aiResponse);
+
+  // This chat already has turns, so the RAG should have had them. If not, the
+  // chat sat idle past the RAG's session lifetime (7 days) and this answer was
+  // written without the earlier conversation.
+  if (!aiResponse.sessionFound) {
+    console.info(`RAG had no session for chat ${chatId}; answered without earlier turns.`);
+  }
 
   // Create user's message
   const userMessage = await prisma.message.create({
@@ -428,7 +373,7 @@ exports.addMessageToExistingChat = async (chatId, userId, message, perspective =
       role: 'assistant',
       content: aiResponse.answer,
       category: responseCategory,  // Track which perspective/category this response used
-      metadata: buildAssistantMetadata(aiResponse, memoryMode)
+      metadata: buildAssistantMetadata(aiResponse)
     }
   });
 
@@ -498,13 +443,15 @@ exports.submitMessageFeedback = async (messageId, userId, score, comment = null)
 /**
  * Look up a downloadable export attached to an AI answer.
  *
- * Reports expiry rather than hiding it, so the caller can tell the user their
- * download has lapsed instead of sending them to a dead storage link.
+ * The link stored with the answer lasts only 24 hours, so a fresh one is
+ * fetched from the RAG on every download. When the file itself is gone, this
+ * reports it as expired so the caller can tell the user to ask again.
  *
  * @param {string} messageId - Message the export belongs to
  * @param {string} artifactId - Artifact id from the answer's metadata
  * @param {string} userId - User's ID (for authorization)
- * @returns {{artifact: object, expired: boolean}|null} Null if not found/unauthorized
+ * @returns {{url: string, filename: string, expiresInSeconds: number|null}|{expired: true}|null}
+ *   Fresh link, `{ expired: true }` if the file is gone, or null if not found/unauthorized
  */
 exports.getMessageArtifact = async (messageId, artifactId, userId) => {
   // Match through the owning chat so exports stay private to their owner
@@ -522,14 +469,20 @@ exports.getMessageArtifact = async (messageId, artifactId, userId) => {
     return null;
   }
 
-  // We cannot ask the storage provider whether a signed URL is still good - the
-  // signature covers the HTTP method, so probing it would fail even when valid.
-  // Judge from when we received it instead.
-  const fetchedAt = message.metadata?.artifactsFetchedAt;
-  const expired =
-    !fetchedAt || Date.now() - new Date(fetchedAt).getTime() > ARTIFACT_URL_TTL_MS;
+  const fresh = await refreshArtifactUrl({
+    artifactId: artifact.id,
+    filename: artifact.filename
+  });
 
-  return { artifact, expired };
+  if (!fresh) {
+    return { expired: true };
+  }
+
+  return {
+    url: fresh.url,
+    filename: artifact.filename,
+    expiresInSeconds: fresh.expiresInSeconds
+  };
 };
 
 /**

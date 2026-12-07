@@ -1,4 +1,5 @@
 const authService = require('../services/authService');
+const { isGuestUser } = require('../services/guestService');
 const {
   getUserSettings,
   updateUserSettings,
@@ -51,8 +52,17 @@ exports.getProfile = async (req, res) => {
  */
 exports.updateProfile = async (req, res) => {
   try {
-    const { name, email, password, organization, intendedUsage } = req.body;
+    const { name, email, password, currentPassword, organization, intendedUsage } = req.body;
     const userId = req.user.id;
+
+    // Guest accounts from the test link stay guests: giving one an email or a
+    // password would quietly turn a throwaway account into a real one.
+    if (isGuestUser(req.user) && (email !== undefined || password !== undefined)) {
+      return res.status(403).json({
+        error: 'Guest accounts cannot change their email or password. Please sign up for a full account.',
+        code: 'GUEST_ACTION_NOT_ALLOWED'
+      });
+    }
     // The frontend labels this field "Role / Profession", so accept either name.
     const profession = req.body.profession !== undefined ? req.body.profession : req.body.role;
 
@@ -72,6 +82,15 @@ exports.updateProfile = async (req, res) => {
       const passwordValidation = isValidPassword(password);
       if (!passwordValidation.isValid) {
         return res.status(400).json({ error: passwordValidation.message });
+      }
+
+      // Checked before anything is saved, so a wrong current password rejects the
+      // whole request rather than saving the other fields and dropping the password.
+      // 400 rather than 401: the session itself is fine, and a 401 would make the
+      // frontend treat a typo as being signed out.
+      const passwordCheck = await authService.verifyCurrentPassword(userId, currentPassword);
+      if (!passwordCheck.success) {
+        return res.status(400).json({ error: passwordCheck.message, code: passwordCheck.code });
       }
     }
 
@@ -163,8 +182,10 @@ exports.deleteAccount = async (req, res) => {
     // Delete account (verifies identity first)
     const result = await authService.deleteUser(userId, { password, idToken: googleToken });
 
+    // 400 rather than 401, as with a password change: the session is fine, and a 401
+    // would make the frontend sign the user out over a mistyped password.
     if (!result.success) {
-      return res.status(401).json({ error: result.message });
+      return res.status(400).json({ error: result.message });
     }
 
     res.status(200).json({ message: 'Account deleted successfully' });

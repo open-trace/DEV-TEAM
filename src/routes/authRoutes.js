@@ -1,8 +1,32 @@
 const express = require('express');
 const { signup, login, googleSignIn, logout, verifyEmailAddress, verifyEmailChange, resendVerification, forgotPassword, resetPassword } = require('../controllers/authController');
 const auth = require('../middleware/authMiddleware');
+const rateLimit = require('express-rate-limit');
+const { startGuestSession } = require('../controllers/guestController');
 
 const router = express.Router();
+
+// Each call to the guest link creates a new account, so cap it per network. Clients
+// in one office share an IP, hence 20 an hour rather than a handful. Wrong-key
+// attempts count too, which also slows down anyone guessing the key.
+const guestAccessLimiter = rateLimit({
+  windowMs: 60 * 60 * 1000, // 1 hour
+  limit: 20,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: {
+    success: false,
+    code: 'GUEST_RATE_LIMITED',
+    message: 'Too many guest sessions from this network. Please try again later.'
+  }
+});
+
+/**
+ * @route   POST /api/auth/test-access
+ * @desc    Start a guest session from the shared test link (temporary, for testers)
+ * @access  Public, needs the key from the link
+ */
+router.post('/test-access', guestAccessLimiter, startGuestSession);
 
 /**
  * @route   POST /api/auth/signup

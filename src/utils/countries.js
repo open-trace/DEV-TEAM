@@ -20,8 +20,13 @@ const normalizeCountry = (country) => {
   const trimmed = country.trim();
   if (!trimmed) return null;
 
-  // getAlpha2Code matches names case-insensitively (and handles known aliases)
-  const code = countries.getAlpha2Code(trimmed, 'en');
+  // Accept valid ISO alpha-2 codes as well as country names and aliases.
+  const alpha2Code = trimmed.toUpperCase();
+  const isAlpha2Code = /^[A-Z]{2}$/.test(alpha2Code);
+  const code = isAlpha2Code && countries.getName(alpha2Code, 'en')
+    ? alpha2Code
+    : countries.getAlpha2Code(trimmed, 'en');
+
   if (!code) return null;
 
   return countries.getName(code, 'en');
